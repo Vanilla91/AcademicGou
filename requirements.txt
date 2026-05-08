@@ -1,6 +1,5 @@
-# OpenDraft - Python Dependencies
-# Minimal dependencies for maximum simplicity
-# Version bounds added for security and stability
+# AcademicGOU - Python Dependencies
+# Desktop GUI + multi-provider LLM workflow
 
 # === LLM APIs ===
 anthropic>=0.20.0,<1.0.0
@@ -27,3 +26,7 @@ python-dotenv>=1.0.0,<2.0.0 # Load .env files
 rich>=13.0.0,<14.0.0        # Pretty terminal output (for scripts)
 psutil>=5.9.0,<7.0.0        # System monitoring for health checks
 tenacity>=8.2.0,<10.0.0    # Production-grade retry with exponential backoff
+
+# NOTE:
+# tkinter is part of Python standard library on most platforms.
+# If missing, install system package (e.g., python3-tk) instead of pip.

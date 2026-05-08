@@ -1,0 +1,1505 @@
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Callable, Optional, Any, Dict, List
+import math
+import logging
+import re
+from datetime import datetime
+from collections import Counter
+from urllib.parse import urlparse
+from concurrent.futures import ThreadPoolExecutor, as_completed
+
+from docx import Document
+from docx.shared import Pt, RGBColor
+from docx.oxml.ns import qn
+from docx.oxml import OxmlElement
+
+from .models import WorkflowState, Paper
+from .search import hybrid_search_recent
+from engine.utils.agent_runner import setup_model
+
+
+PhaseCallback = Optional[Callable[[int, int, str], None]]
+TextReviewCallback = Optional[Callable[[str, str], str]]
+LogCallback = Optional[Callable[[str], None]]
+ContinueDecisionCallback = Optional[Callable[[str], bool]]
+SearchRoundDecisionCallback = Optional[Callable[[str], str]]
+logger = logging.getLogger(__name__)
+
+
+class AcademicGOUWorkflow:
+    """AcademicGOU 主流程：选题->主流研究简报->摘要->摘要驱动报告。"""
+
+    def __init__(
+        self,
+        language: str = "zh",
+        output_dir: Path | None = None,
+        model_temperature: float = 0.55,
+        phase_temperatures: Optional[Dict[str, float]] = None,
+    ):
+        self.language = language
+        self.output_dir = output_dir or Path("tests/outputs/academicgou")
+        self.output_dir.mkdir(parents=True, exist_ok=True)
+        self.model = setup_model(temperature_override=model_temperature)
+        self.phase_temperatures = {
+            "translate": 0.1,
+            "search_query": 0.2,
+            "brief": 0.45,
+            "abstract": 0.55,
+            "outline": 0.35,
+            "report": 0.65,
+            "keyword": 0.3,
+        }
+        if phase_temperatures:
+            self.phase_temperatures.update({k: float(v) for k, v in phase_temperatures.items()})
+
+    def _call_phase(self, cb: PhaseCallback, idx: int, total: int, name: str) -> None:
+        if cb:
+            cb(idx, total, name)
+
+    def _gen(self, prompt: str, phase: str = "report") -> str:
+        temp = self.phase_temperatures.get(phase, self.phase_temperatures.get("report", 0.6))
+        response = self.model.generate_content(prompt, generation_config={"temperature": temp})
+        return (getattr(response, "text", "") or "").strip()
+
+    def _extract_single_line_answer(self, raw_text: str, fallback: str) -> str:
+        if not raw_text.strip():
+            return fallback
+        cleaned = raw_text.replace("```", "").strip()
+        lines = [ln.strip(" \t\"'") for ln in cleaned.splitlines() if ln.strip()]
+        if not lines:
+            return fallback
+
+        skip_prefixes = (
+            "hmm", "okay", "let me", "i need", "i should", "the user", "this appears",
+            "the translation should", "final check", "first,", "looking at", "now,",
+        )
+        for ln in reversed(lines):
+            low = ln.lower()
+            if low.startswith(skip_prefixes):
+                continue
+            if len(ln) < 3:
+                continue
+            return re.sub(r"\s+", " ", ln).strip()
+        return re.sub(r"\s+", " ", lines[-1]).strip()
+
+    def _translate(self, text: str, target_lang: str) -> str:
+        prompt = (
+            f"Translate the following text into {target_lang}. "
+            f"Return one line only. Do not include reasoning, explanations, or analysis.\n\n{text}"
+        )
+        out = self._gen(prompt, phase="translate")
+        return self._extract_single_line_answer(out, text)
+
+    def _papers_to_bullets(self, papers: list[Paper]) -> str:
+        lines = []
+        for i, p in enumerate(papers, 1):
+            author_str = ", ".join(p.authors[:3]) if p.authors else "Unknown"
+            lines.append(f"{i}. {p.title} ({p.year}) | {author_str} | {p.venue} | DOI: {p.doi} | {p.url}")
+        return "\n".join(lines)
+
+    def run(
+        self,
+        topic: str,
+        interest_focus: str,
+        research_depth: str = "deep",
+        reference_material: str = "",
+        enable_domain_focus: bool = True,
+        focus_domain: str = "电气绝缘领域",
+        year_from: int = 2021,
+        year_to: int = 2025,
+        mainstream_rows: int = 30,
+        focus_rows: int = 15,
+        phase_callback: PhaseCallback = None,
+        log_callback: LogCallback = None,
+        continue_on_low_relevance_callback: ContinueDecisionCallback = None,
+        search_round_decision_callback: SearchRoundDecisionCallback = None,
+        brief_review_callback: TextReviewCallback = None,
+        abstract_review_callback: TextReviewCallback = None,
+        outline_review_callback: TextReviewCallback = None,
+        final_review_callback: TextReviewCallback = None,
+        prompt_overrides: Optional[Dict[str, str]] = None,
+        enable_page_limit: bool = False,
+        page_limit_override: Optional[int] = None,
+        report_name: str = "",
+    ) -> WorkflowState:
+        state = WorkflowState(user_topic=topic, language=self.language, research_depth=research_depth)
+        page_limit = page_limit_override if page_limit_override and page_limit_override > 0 else self._default_page_limit(research_depth)
+        state.page_limit_enabled = bool(enable_page_limit)
+        state.page_limit = page_limit if enable_page_limit else None
+        state.prompt_overrides = prompt_overrides or {}
+        reference_block = f"\n\nUser provided reference material:\n{reference_material}\n" if reference_material else ""
+        # Depth segmentation is deprecated; keep deep mode behavior only.
+        research_depth = "deep"
+        depth_rows_main = max(1, int(mainstream_rows or 30))
+        depth_rows_focus = max(1, int(focus_rows or 15))
+        y_from = min(year_from, year_to)
+        y_to = max(year_from, year_to)
+        self._emit(
+            f"[AcademicGOU] research_depth={research_depth} mainstream_rows={depth_rows_main} focus_rows={depth_rows_focus} year_range={y_from}-{y_to}",
+            log_callback,
+        )
+        if enable_page_limit:
+            self._emit(f"[AcademicGOU] Page-limit mode enabled: target={page_limit} pages (non-truncating)", log_callback)
+        else:
+            self._emit("[AcademicGOU] Page-limit mode disabled", log_callback)
+
+        total = 4
+
+        # 1) 选题 + 主流研究简报
+        self._call_phase(phase_callback, 1, total, "选题与主流研究简报")
+        state.translated_topic = self._translate(state.user_topic, "English")
+        self._emit(f"[AcademicGOU] Topic translated to English: {state.translated_topic}", log_callback)
+
+        domain_text = focus_domain.strip() if focus_domain else "电气绝缘领域"
+        domain_text_en = self._translate(domain_text, "English") if enable_domain_focus else ""
+        self._emit(f"[AcademicGOU] Focus domain(EN): {domain_text_en or 'N/A'}", log_callback)
+        state.mainstream_papers, mainstream_avg_rel, mainstream_strong_ratio, mainstream_strong_count = self._retrieve_with_retries(
+            query_seed=f"{state.translated_topic}; domain: {domain_text_en}" if enable_domain_focus else state.translated_topic,
+            topic=state.translated_topic,
+            focus_domain=domain_text_en if enable_domain_focus else "",
+            target_count=depth_rows_main,
+            stage_name="Mainstream",
+            research_depth=research_depth,
+            year_from=y_from,
+            year_to=y_to,
+            search_round_decision_callback=search_round_decision_callback,
+            log_callback=log_callback,
+        )
+        mainstream_target = max(1, math.ceil(depth_rows_main * 0.8))
+        if len(state.mainstream_papers) < mainstream_target or mainstream_avg_rel < 80 or mainstream_strong_ratio < 80 or mainstream_strong_count < mainstream_target:
+            msg = (
+                f"主流检索在完成多轮融合后仍相关度不足：当前查找到强相关文献 {mainstream_strong_count} 篇，"
+                f"阶段累计相关文献 {len(state.mainstream_papers)} 篇，"
+                f"目标至少 {mainstream_target} 篇。"
+                f"（平均相关度 {mainstream_avg_rel:.1f}% / 强相关占比 {mainstream_strong_ratio:.1f}%）是否继续生成？"
+            )
+            if continue_on_low_relevance_callback and continue_on_low_relevance_callback(msg):
+                self._emit("[AcademicGOU] User chose to continue despite low mainstream relevance.", log_callback)
+            else:
+                raise ValueError(msg)
+        self._emit(f"[AcademicGOU] Mainstream papers fetched: {len(state.mainstream_papers)}", log_callback)
+        for p in state.mainstream_papers[:30]:
+            self._emit(f"[Paper/Mainstream] {p.year} | {p.title} | DOI={p.doi or 'N/A'} | URL={p.url or 'N/A'}", log_callback)
+        mainstream_papers_text = self._papers_to_bullets(state.mainstream_papers)
+
+        brief_prompt = state.prompt_overrides.get("brief_prompt") or (
+            f"You are an academic analyst. Based ONLY on REAL papers listed below, write a 2-3 page mainstream research briefing. "
+            f"Focus on current trends, key methods, debates, gaps.\n"
+            f"IMPORTANT: Do not simulate analysis from general knowledge. Use only listed papers and their metadata.\n"
+            f"Output language: {self.language}.\n"
+            f"Topic (English for search): {state.translated_topic}\n\n"
+            f"Papers:\n{mainstream_papers_text}"
+            f"{reference_block}"
+        )
+        state.mainstream_brief = self._gen(brief_prompt, phase="brief")
+        self._emit("[AcademicGOU] Mainstream brief generated", log_callback)
+        if brief_review_callback:
+            state.mainstream_brief = brief_review_callback("主流研究内容简报（可编辑后继续）", state.mainstream_brief)
+
+        # 2) 用户兴趣驱动二次检索 + 摘要生成
+        self._call_phase(phase_callback, 2, total, "兴趣确认与摘要草稿")
+        state.interest_focus_user = interest_focus
+        state.translated_interest_focus = self._translate(interest_focus, "English")
+        self._emit(f"[AcademicGOU] Interest translated to English: {state.translated_interest_focus}", log_callback)
+
+        focus_keywords = self._decompose_focus_keywords(state.translated_interest_focus, max_k=10)
+        state.focus_papers, focus_avg_rel, focus_strong_ratio, focus_strong_count = self._retrieve_with_retries(
+            query_seed=(
+                f"{state.translated_topic}; focus keywords: {' '.join(focus_keywords)}; domain: {domain_text_en}"
+                if enable_domain_focus else f"{state.translated_topic}; focus: {state.translated_interest_focus}"
+            ),
+            topic=state.translated_topic,
+            focus_domain=domain_text_en if enable_domain_focus else "",
+            target_count=depth_rows_focus,
+            stage_name="Focus",
+            research_depth=research_depth,
+            year_from=y_from,
+            year_to=y_to,
+            focus_keywords=focus_keywords,
+            search_round_decision_callback=search_round_decision_callback,
+            log_callback=log_callback,
+        )
+        focus_target = max(1, math.ceil(depth_rows_focus * 0.8))
+        if len(state.focus_papers) < focus_target or focus_avg_rel < 80 or focus_strong_ratio < 80 or focus_strong_count < focus_target:
+            msg = (
+                f"兴趣检索在完成多轮融合后仍相关度不足：当前查找到强相关文献 {focus_strong_count} 篇，"
+                f"阶段累计相关文献 {len(state.focus_papers)} 篇，"
+                f"目标至少 {focus_target} 篇。"
+                f"（平均相关度 {focus_avg_rel:.1f}% / 强相关占比 {focus_strong_ratio:.1f}%）是否继续生成？"
+            )
+            if continue_on_low_relevance_callback and continue_on_low_relevance_callback(msg):
+                self._emit("[AcademicGOU] User chose to continue despite low focus relevance.", log_callback)
+            else:
+                raise ValueError(msg)
+        self._emit(f"[AcademicGOU] Focus papers fetched: {len(state.focus_papers)}", log_callback)
+        for p in state.focus_papers[:30]:
+            self._emit(f"[Paper/Focus] {p.year} | {p.title} | DOI={p.doi or 'N/A'} | URL={p.url or 'N/A'}", log_callback)
+        focus_papers_text = self._papers_to_bullets(state.focus_papers)
+
+        abstract_prompt = state.prompt_overrides.get("abstract_prompt") or (
+            f"Using the mainstream brief and focus papers, write a 1-page academic abstract draft. "
+            f"Output language: {self.language}. Topic: {state.translated_topic}.\n"
+            f"User focus: {state.translated_interest_focus}.\n"
+            f"Mainstream Brief:\n{state.mainstream_brief}\n\n"
+            f"Focus papers:\n{focus_papers_text}"
+            f"{reference_block}"
+        )
+        state.abstract_draft = self._gen(abstract_prompt, phase="abstract")
+        self._emit("[AcademicGOU] Abstract draft generated", log_callback)
+        if abstract_review_callback:
+            state.abstract_draft = abstract_review_callback("摘要初稿（可编辑后继续）", state.abstract_draft)
+
+        depth_outline_cfg = self._depth_outline_profile(research_depth)
+        self._emit(
+            "[AcademicGOU] Outline depth profile: "
+            f"L1={depth_outline_cfg['level1_range'][0]}-{depth_outline_cfg['level1_range'][1]}, "
+            f"L2/parent<={depth_outline_cfg['max_level2_per_l1']}, "
+            f"L3/parent<={depth_outline_cfg['max_level3_per_l2']}, "
+            f"total_headings<={depth_outline_cfg['max_total_headings']}",
+            log_callback,
+        )
+
+        # 3) 摘要驱动研究报告框架（3级标题+提示词）
+        self._call_phase(phase_callback, 3, total, "摘要驱动框架生成")
+        outline_prompt = state.prompt_overrides.get("outline_prompt") or (
+            f"Create a research report outline from the abstract with maximum 3 heading levels. "
+            f"For EACH heading include writing prompts under it. Output language: {self.language}.\n"
+            f"Provide clear formatting for Level1/Level2/Level3 headings.\n\n"
+            f"Depth mode: {research_depth}. "
+            f"Enforce heading density: Level1 count {depth_outline_cfg['level1_range'][0]}-{depth_outline_cfg['level1_range'][1]}, "
+            f"Level2 <= {depth_outline_cfg['max_level2_per_l1']} per Level1, "
+            f"Level3 <= {depth_outline_cfg['max_level3_per_l2']} per Level2, "
+            f"total headings <= {depth_outline_cfg['max_total_headings']}.\n"
+            f"{depth_outline_cfg['guidance']}\n\n"
+            f"IMPORTANT: Add a dedicated [FORMAT_SPEC] block including:\n"
+            f"font_name, font_size_pt, font_color_hex, heading_color_hex, line_spacing, paragraph_spacing_pt.\n"
+            f"Abstract:\n{state.abstract_draft}\n"
+            f"{reference_block}"
+        )
+        state.report_outline = self._gen(outline_prompt, phase="outline")
+        self._emit("[AcademicGOU] Outline generated (with format spec requirement)", log_callback)
+        self._emit(f"[AcademicGOU] Outline content:\n{state.report_outline}", log_callback)
+        if outline_review_callback:
+            state.report_outline = outline_review_callback("研究报告框架（可编辑后继续）", state.report_outline)
+        state.format_spec = self._extract_format_spec(state.report_outline)
+        self._emit(f"[AcademicGOU] Format spec parsed:\n{state.format_spec}", log_callback)
+
+        # 4) 草稿生成 + 最终确认 + DOCX导出
+        self._call_phase(phase_callback, 4, total, "研究报告生成与导出")
+        verified_refs = self._build_verified_references(state.mainstream_papers, state.focus_papers)
+        heading_items = self._extract_headings_with_levels(state.report_outline)
+        self._emit(
+            f"[AcademicGOU] Parsed headings before depth-limit: total={len(heading_items)} | "
+            f"L1={sum(1 for _, lvl in heading_items if lvl == 1)} "
+            f"L2={sum(1 for _, lvl in heading_items if lvl == 2)} "
+            f"L3={sum(1 for _, lvl in heading_items if lvl == 3)}",
+            log_callback,
+        )
+        heading_items = self._apply_depth_limits(heading_items, depth_outline_cfg)
+        heading_items = self._ensure_min_outline_detail(heading_items, depth_outline_cfg)
+        self._emit(
+            f"[AcademicGOU] Headings after depth-limit: total={len(heading_items)} | "
+            f"L1={sum(1 for _, lvl in heading_items if lvl == 1)} "
+            f"L2={sum(1 for _, lvl in heading_items if lvl == 2)} "
+            f"L3={sum(1 for _, lvl in heading_items if lvl == 3)}",
+            log_callback,
+        )
+        if not heading_items:
+            heading_items = [("研究背景", 1), ("技术现状与问题", 1), ("改进路径与建议", 1), ("结论", 1)]
+        numbered_heading_items = self._number_headings(heading_items)
+
+        section_blocks: List[tuple[str, int, str]] = []
+        min_section_chars = {"quick": 500, "standard": 800, "deep": 1100}.get(research_depth, 800)
+        total_sections = len(numbered_heading_items)
+        section_jobs: List[tuple[int, str, int, str, List[Dict[str, str]]]] = []
+        for section_idx, (heading, level, numbered_heading) in enumerate(numbered_heading_items, 1):
+            section_refs = self._select_references_for_heading(heading, verified_refs, top_k=10)
+            section_jobs.append((section_idx, heading, level, numbered_heading, section_refs))
+
+        generated_sections: Dict[int, tuple[str, int, str, int]] = {}
+        with ThreadPoolExecutor(max_workers=5) as pool:
+            futures = {}
+            for section_idx, heading, level, numbered_heading, section_refs in section_jobs:
+                futures[pool.submit(
+                    self._generate_single_section,
+                    state,
+                    section_idx,
+                    total_sections,
+                    heading,
+                    level,
+                    numbered_heading,
+                    section_refs,
+                    min_section_chars,
+                    reference_block,
+                )] = (section_idx, numbered_heading, level, len(section_refs))
+
+            for fut in as_completed(futures):
+                section_idx, numbered_heading, level, ref_count = futures[fut]
+                section_text = fut.result()
+                generated_sections[section_idx] = (numbered_heading, level, section_text.strip(), ref_count)
+                self._emit(f"[AcademicGOU] Section generated: L{level} {numbered_heading} | refs={ref_count}", log_callback)
+
+        for section_idx in sorted(generated_sections.keys()):
+            numbered_heading, level, section_text, _ = generated_sections[section_idx]
+            section_blocks.append((numbered_heading, level, section_text))
+
+        report_body = "\n\n".join(f"{h}\n{t}" for h, _, t in section_blocks)
+        reference_lines = [self._format_gb_reference(i, ref) for i, ref in enumerate(verified_refs, 1)]
+        state.reference_list_text = "\n".join(reference_lines)
+        state.report_draft = f"{report_body}\n\n参考文献\n{state.reference_list_text}" if state.reference_list_text else report_body
+        state.estimated_pages = self._estimate_pages(state.report_draft)
+        if enable_page_limit and page_limit and state.estimated_pages > page_limit:
+            self._emit(
+                f"[AcademicGOU] Page-limit target({page_limit}) exceeded with full-outline generation "
+                f"(estimated {state.estimated_pages} pages). Report kept完整以保证结构不被截断。",
+                log_callback,
+            )
+        self._emit("[AcademicGOU] Full report draft generated by section merge", log_callback)
+        self._emit(f"[AcademicGOU] Verified references prepared: {len(verified_refs)}", log_callback)
+
+        if final_review_callback:
+            state.report_draft = final_review_callback("最终文档（导出前可编辑）", state.report_draft)
+
+        keywords = self._generate_keywords(state.abstract_draft)
+        doc = Document()
+        self._add_cover_page(doc, state.user_topic)
+        self._add_toc(doc)
+
+        doc.add_heading("摘要", level=1)
+        doc.add_paragraph(self._clean_markdown_artifacts(state.abstract_draft))
+        doc.add_heading("关键字", level=1)
+        doc.add_paragraph(keywords)
+        doc.add_heading("研究报告", level=1)
+        for heading, level, section_text in section_blocks:
+            doc.add_heading(heading, level=min(max(level, 1), 3))
+            self._add_text_with_superscript_citations(doc, self._clean_markdown_artifacts(section_text))
+
+        doc.add_heading("参考文献", level=1)
+        for line in reference_lines:
+            doc.add_paragraph(line)
+        self._add_visualization_section(doc, verified_refs)
+
+        self._apply_docx_format(doc, state.format_spec)
+        filename = self._build_report_filename(state.user_topic, report_name)
+        docx_path = self.output_dir / filename
+        doc.save(docx_path)
+        state.final_docx_path = docx_path
+        self._emit(f"[AcademicGOU] DOCX exported: {docx_path}", log_callback)
+
+        return state
+
+
+    def _build_report_filename(self, topic: str, report_name: str = "") -> str:
+        base = (report_name or f"{topic}_academicgou").strip()
+        safe_base = re.sub(r'[\\/:*?"<>|]+', "_", base)
+        safe_base = re.sub(r"\s+", "_", safe_base).strip("_") or "academicgou_report"
+        ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+        return f"{safe_base}_{ts}.docx"
+
+    def _strip_leading_heading_echo(self, section_text: str, numbered_heading: str, heading: str) -> str:
+        text = (section_text or "").strip()
+        if not text:
+            return text
+
+        normalized_numbered = re.sub(r"\s+", " ", numbered_heading.strip()).lower()
+        normalized_plain = re.sub(r"\s+", " ", heading.strip()).lower()
+        cleaned_lines: List[str] = []
+        skipped = 0
+        for raw_line in text.splitlines():
+            line = raw_line.strip()
+            if not line:
+                if skipped == 0:
+                    continue
+                cleaned_lines.append(raw_line)
+                continue
+
+            line_no_md = re.sub(r"^#{1,6}\s*", "", line)
+            line_no_md = re.sub(r"^[-*•]\s*", "", line_no_md).strip()
+            line_no_md = line_no_md.replace("**", "").replace("__", "").strip()
+            normalized_line = re.sub(r"\s+", " ", line_no_md).lower()
+
+            is_heading_echo = (
+                normalized_line == normalized_numbered
+                or normalized_line == normalized_plain
+                or normalized_line.startswith(normalized_numbered + " ")
+                or normalized_line.startswith(normalized_plain + " ")
+            )
+            if skipped < 2 and is_heading_echo:
+                skipped += 1
+                continue
+
+            cleaned_lines.append(raw_line)
+
+        cleaned = "\n".join(cleaned_lines).strip()
+        return cleaned or text
+
+    def _generate_single_section(
+        self,
+        state: WorkflowState,
+        section_idx: int,
+        total_sections: int,
+        heading: str,
+        level: int,
+        numbered_heading: str,
+        section_refs: List[Dict[str, str]],
+        min_section_chars: int,
+        reference_block: str,
+    ) -> str:
+        refs_for_prompt = "\n".join(
+            f"[{i}] {r['title']} ({r['year']}) | {r['authors']} | DOI: {r['doi'] or 'N/A'} | URL: {r['url']}"
+            for i, r in enumerate(section_refs, 1)
+        )
+        section_prompt = state.prompt_overrides.get("report_prompt") or (
+            f"Write ONE thesis section for heading: {numbered_heading}\n"
+            f"You are currently writing section {section_idx}/{total_sections} in the fixed outline order.\n"
+            f"Output language: {self.language}. Minimum length: {min_section_chars} Chinese characters (or equivalent depth).\n"
+            f"Only write the content for this heading; do NOT write other headings.\n"
+            f"Do NOT repeat the heading text itself in the body.\n"
+            f"Use in-text numeric citations like [1], [2] from the provided references only.\n"
+            f"Do NOT output markdown bullets or ** markers.\n\n"
+            f"Topic: {state.user_topic}\n"
+            f"Abstract:\n{state.abstract_draft}\n\n"
+            f"Section references:\n{refs_for_prompt}\n"
+            f"{reference_block}"
+        )
+        section_text = self._gen(section_prompt, phase="report")
+        return self._strip_leading_heading_echo(section_text, numbered_heading, heading)
+
+
+    def _add_cover_page(self, doc: Document, topic: str) -> None:
+        doc.add_heading(topic, level=0)
+        doc.add_paragraph("AcademicGOU 自动生成研究报告")
+        doc.add_paragraph(datetime.now().strftime("%Y-%m-%d"))
+        doc.add_page_break()
+
+    def _add_toc(self, doc: Document) -> None:
+        doc.add_heading("目录", level=1)
+        p = doc.add_paragraph()
+
+        fld_simple = OxmlElement('w:fldSimple')
+        fld_simple.set(qn('w:instr'), 'TOC \\o "1-3" \\h \\z \\u')
+
+        run = OxmlElement('w:r')
+        text_el = OxmlElement('w:t')
+        text_el.text = '右键更新目录'
+        run.append(text_el)
+        fld_simple.append(run)
+
+        p._p.append(fld_simple)
+        doc.add_page_break()
+
+    def _add_visualization_section(self, doc: Document, refs: List[Dict[str, str]]) -> None:
+        """Add auto-generated statistical tables and a simple flow diagram block."""
+        doc.add_heading("统计图表与流程图", level=1)
+        doc.add_paragraph("以下图表由参考文献元数据自动生成，可直接用于报告中的统计分析与方法说明。")
+
+        year_counts: Dict[str, int] = {}
+        for r in refs:
+            y = str(r.get("year", "")).strip()
+            if re.fullmatch(r"\d{4}", y):
+                year_counts[y] = year_counts.get(y, 0) + 1
+        if year_counts:
+            doc.add_heading("图表1：参考文献年份分布（统计表）", level=2)
+            tb = doc.add_table(rows=1, cols=2)
+            tb.style = "Table Grid"
+            tb.rows[0].cells[0].text = "年份"
+            tb.rows[0].cells[1].text = "文献数量"
+            for y, c in sorted(year_counts.items(), key=lambda x: x[0]):
+                row = tb.add_row().cells
+                row[0].text = y
+                row[1].text = str(c)
+
+        source_counter: Counter[str] = Counter()
+        for r in refs:
+            url = (r.get("url") or "").strip()
+            host = urlparse(url).netloc.lower()
+            if host.startswith("www."):
+                host = host[4:]
+            source_counter[host or "unknown"] += 1
+        if source_counter:
+            doc.add_heading("图表2：文献来源平台分布（Top 8）", level=2)
+            tb2 = doc.add_table(rows=1, cols=2)
+            tb2.style = "Table Grid"
+            tb2.rows[0].cells[0].text = "来源域名"
+            tb2.rows[0].cells[1].text = "文献数量"
+            for host, c in source_counter.most_common(8):
+                row = tb2.add_row().cells
+                row[0].text = host
+                row[1].text = str(c)
+
+        doc.add_heading("图3：研究流程框图（文本版）", level=2)
+        flow_steps = [
+            "研究主题定义",
+            "多源文献检索（OpenAlex/Crossref/Semantic Scholar）",
+            "相关度筛选与去重",
+            "摘要与大纲生成",
+            "分节写作与引用绑定",
+            "文档导出与格式化",
+        ]
+        for i, step in enumerate(flow_steps, 1):
+            suffix = "  ↓" if i < len(flow_steps) else ""
+            doc.add_paragraph(f"[{i}] {step}{suffix}")
+
+    def _emit(self, message: str, cb: LogCallback) -> None:
+        if cb:
+            cb(message)
+        else:
+            logger.info(message)
+
+
+    def _default_page_limit(self, research_depth: str) -> int:
+        return {"quick": 12, "standard": 24, "deep": 40}.get(research_depth, 24)
+
+    def _depth_outline_profile(self, research_depth: str) -> Dict[str, Any]:
+        depth = (research_depth or "standard").strip().lower()
+        if depth == "quick":
+            return {
+                "level1_range": (3, 4),
+                "max_level2_per_l1": 2,
+                "max_level3_per_l2": 1,
+                "max_total_headings": 10,
+                "guidance": (
+                    "Keep the structure concise and practical. Prefer broad sections with short argument chains; "
+                    "use Level3 only when absolutely necessary."
+                ),
+            }
+        if depth == "deep":
+            return {
+                "level1_range": (5, 7),
+                "max_level2_per_l1": 4,
+                "max_level3_per_l2": 3,
+                "max_total_headings": 60,
+                "guidance": (
+                    "Make the structure highly analytical. Add dedicated subsections for methodology, benchmarks, "
+                    "failure modes, validation, and forward-looking discussion."
+                ),
+            }
+        return {
+            "level1_range": (4, 5),
+            "max_level2_per_l1": 3,
+            "max_level3_per_l2": 2,
+            "max_total_headings": 30,
+            "guidance": (
+                "Provide balanced detail and readability. Cover methods and evidence clearly without over-fragmenting headings."
+            ),
+        }
+
+    def _estimate_pages(self, text: str, chars_per_page: int = 900) -> int:
+        if not text.strip():
+            return 0
+        cleaned = re.sub(r"\s+", "", text)
+        return max(1, math.ceil(len(cleaned) / chars_per_page))
+
+    def _build_verified_references(self, mainstream: List[Paper], focus: List[Paper]) -> List[Dict[str, str]]:
+        seen = set()
+        refs: List[Dict[str, str]] = []
+        for p in mainstream + focus:
+            key = (p.doi or p.title).strip().lower()
+            if not key or key in seen:
+                continue
+            seen.add(key)
+            refs.append(
+                {
+                    "title": p.title,
+                    "year": str(p.year),
+                    "authors": ", ".join(p.authors[:5]) if p.authors else "Unknown",
+                    "doi": p.doi,
+                    "url": p.url or (f"https://doi.org/{p.doi}" if p.doi else ""),
+                    "verified_by": "Crossref API" if p.doi else "Crossref metadata (no DOI)",
+                }
+            )
+        return refs
+
+    def _extract_format_spec(self, outline_text: str) -> str:
+        if "[FORMAT_SPEC]" in outline_text:
+            return outline_text.split("[FORMAT_SPEC]", 1)[1].strip()
+        # fallback template for user edit
+        return (
+            "font_name: Times New Roman\n"
+            "font_size_pt: 12\n"
+            "font_color_hex: #000000\n"
+            "heading_color_hex: #1F3A5F\n"
+            "line_spacing: 1.5\n"
+            "paragraph_spacing_pt: 6\n"
+        )
+
+    def _apply_docx_format(self, doc: Document, format_spec: str) -> None:
+        font_name = self._get_spec_value(format_spec, ["font_name", "字体"], "Times New Roman")
+        font_size = self._safe_float(self._get_spec_value(format_spec, ["font_size_pt", "字号"], "12"), 12.0)
+        font_color = self._get_spec_value(format_spec, ["font_color_hex", "正文字色"], "#000000")
+        heading_color = self._get_spec_value(format_spec, ["heading_color_hex", "标题颜色"], "#1F3A5F")
+        line_spacing = self._safe_float(self._get_spec_value(format_spec, ["line_spacing", "行距"], "1.5"), 1.5)
+        para_spacing = self._safe_float(self._get_spec_value(format_spec, ["paragraph_spacing_pt", "段后距"], "6"), 6.0)
+
+        normal_style = doc.styles["Normal"]
+        normal_style.font.name = font_name
+        normal_style._element.rPr.rFonts.set(qn('w:eastAsia'), font_name)
+        normal_style.font.size = Pt(font_size)
+        rgb = self._hex_to_rgb(font_color)
+        if rgb:
+            normal_style.font.color.rgb = rgb
+
+        for p in doc.paragraphs:
+            p.paragraph_format.line_spacing = line_spacing
+            p.paragraph_format.space_after = Pt(para_spacing)
+            for run in p.runs:
+                run.font.name = font_name
+                run._element.rPr.rFonts.set(qn('w:eastAsia'), font_name)
+                run.font.size = Pt(font_size)
+                rgb_body = self._hex_to_rgb(font_color)
+                if rgb_body:
+                    run.font.color.rgb = rgb_body
+            is_heading = bool(p.style and p.style.name.startswith("Heading"))
+            if self.language.startswith("zh") and not is_heading:
+                p.paragraph_format.first_line_indent = Pt(font_size * 2)
+            if is_heading:
+                p.paragraph_format.first_line_indent = Pt(0)
+                for run in p.runs:
+                    run.font.name = font_name
+                    run._element.rPr.rFonts.set(qn('w:eastAsia'), font_name)
+                    run.font.size = Pt(font_size + 2)
+                    h_rgb = self._hex_to_rgb(heading_color)
+                    if h_rgb:
+                        run.font.color.rgb = h_rgb
+
+    def _get_spec_value(self, spec: str, keys: List[str], default: str) -> str:
+        for key in keys:
+            m = re.search(rf"{re.escape(key)}\s*:\s*(.+)", spec)
+            if m:
+                val = m.group(1).strip()
+                val = val.replace("**", "").replace("__", "").strip()
+                return val
+        return default
+
+    def _safe_float(self, raw: str, default: float) -> float:
+        try:
+            return float(raw)
+        except Exception:
+            m = re.search(r"-?\d+(?:\.\d+)?", str(raw))
+            if not m:
+                return default
+            try:
+                return float(m.group(0))
+            except Exception:
+                return default
+
+    def _hex_to_rgb(self, hex_color: str) -> RGBColor | None:
+        c = hex_color.strip().lstrip("#")
+        if len(c) != 6:
+            return None
+        try:
+            return RGBColor(int(c[0:2], 16), int(c[2:4], 16), int(c[4:6], 16))
+        except Exception:
+            return None
+
+    def _clean_markdown_artifacts(self, text: str) -> str:
+        cleaned = re.sub(r"^\s*[*-]\s+", "", text, flags=re.MULTILINE)
+        cleaned = cleaned.replace("**", "")
+        cleaned = re.sub(r"`{1,3}", "", cleaned)
+        cleaned = re.sub(r"^#{1,6}\s*", "", cleaned, flags=re.MULTILINE)
+        return cleaned.strip()
+
+    def _add_text_with_superscript_citations(self, doc: Document, text: str) -> None:
+        for raw_para in [p for p in text.split("\n") if p.strip()]:
+            para = doc.add_paragraph()
+            parts = re.split(r"(\[\d+\])", raw_para)
+            for part in parts:
+                if re.fullmatch(r"\[\d+\]", part):
+                    run = para.add_run(part)
+                    run.font.superscript = True
+                else:
+                    para.add_run(part)
+
+    def _format_gb_reference(self, idx: int, ref: Dict[str, str]) -> str:
+        # 简化版 GB/T 7714 风格（顺序编码制）
+        authors = ref["authors"] if ref["authors"] != "Unknown" else "佚名"
+        title = ref["title"]
+        year = ref["year"]
+        doi = ref["doi"] or "N/A"
+        url = ref["url"] or ""
+        return f"[{idx}] {authors}. {title}[J]. {year}. DOI:{doi}. {url}"
+
+    def _sanitize_heading_text(self, heading: str) -> str:
+        cleaned = heading.strip()
+        cleaned = cleaned.replace("**", "").replace("__", "")
+        cleaned = re.sub(r"^[\-•*]+\s*", "", cleaned)
+        cleaned = re.sub(r"^(title|heading|标题|小节)\s*[:：]\s*", "", cleaned, flags=re.IGNORECASE)
+        cleaned = re.sub(r"[{}<>\[\]]", "", cleaned)
+        cleaned = re.sub(r"\s+", " ", cleaned).strip()
+        if cleaned.upper() == "FORMAT_SPEC":
+            return ""
+        return cleaned
+
+    def _extract_headings_with_levels(self, outline_text: str) -> List[tuple[str, int]]:
+        items: List[tuple[str, int]] = []
+        for raw in outline_text.splitlines():
+            line = raw.strip()
+            if not line:
+                continue
+            line = line.replace("**", "").strip()
+            line = re.sub(r"^\s*[*-]\s+", "", line)
+            if "写作提示" in line:
+                continue
+            if re.match(r"^(format_spec|\[format_spec\])$", line.strip().lower()):
+                continue
+            if re.match(r"^(font_name|font_size_pt|font_color_hex|heading_color_hex|line_spacing|paragraph_spacing_pt)\s*[:：]", line.strip().lower()):
+                continue
+
+            # Explicit labeled headings from prompt templates:
+            # 一级标题：..., 二级标题：..., 三级标题：...
+            m_labeled = re.match(r"^(一级标题|二级标题|三级标题)\s*[:：]\s*(.+)$", line)
+            if m_labeled:
+                lvl_map = {"一级标题": 1, "二级标题": 2, "三级标题": 3}
+                lvl = lvl_map.get(m_labeled.group(1), 1)
+                content = m_labeled.group(2).strip()
+                # remove numeric outline prefix after the label, e.g. "2.1 标题"
+                content = re.sub(r"^\d+(?:\.\d+){0,3}[\.、)）]?\s*", "", content).strip()
+                items.append((self._sanitize_heading_text(content), lvl))
+                continue
+
+            md_level = 0
+            content = line
+            if line.startswith('#'):
+                md_level = min(max(len(line) - len(line.lstrip('#')), 1), 3)
+                content = line.lstrip('#').strip()
+
+            # Numeric outline forms: 1 / 1. / 1.1 / 1.1. / 1.1.1
+            m_num = re.match(r"^(\d+(?:\.\d+){0,3})[\.、)）]?\s*(.+)$", content)
+            if m_num:
+                depth = m_num.group(1).count('.') + 1
+                # Prefer numeric depth over markdown marker depth.
+                # This keeps structures like "### 1. 引言" at Level 1
+                # instead of incorrectly promoting them to Level 3.
+                lvl = min(max(depth, 1), 3)
+                items.append((self._sanitize_heading_text(m_num.group(2).strip()), lvl))
+                continue
+
+            # Chinese chapter-style level 1
+            if re.match(r"^第[一二三四五六七八九十百千\d]+章", content) or re.match(r"^[一二三四五六七八九十]+、", content):
+                title = re.sub(r"^(第[一二三四五六七八九十百千\d]+章\s*|[一二三四五六七八九十]+、\s*)", "", content).strip()
+                items.append((self._sanitize_heading_text(title or content), max(md_level, 1)))
+                continue
+
+            # Chinese subsection style level 2/3
+            if re.match(r"^\(?[一二三四五六七八九十]+\)?[）.]", content):
+                title = re.sub(r"^\(?[一二三四五六七八九十]+\)?[）.]\s*", "", content).strip()
+                items.append((self._sanitize_heading_text(title or content), max(md_level, 2)))
+                continue
+
+            if re.match(r"^\(?\d+\)?[）.、)]", content):
+                title = re.sub(r"^\(?\d+\)?[）.、)]\s*", "", content).strip()
+                items.append((self._sanitize_heading_text(title or content), max(md_level, 1)))
+                continue
+
+            if md_level:
+                items.append((self._sanitize_heading_text(content), md_level))
+
+        seen = set()
+        dedup: List[tuple[str, int]] = []
+        for title, lvl in items:
+            if not title:
+                continue
+            key = title.lower()
+            if key in seen:
+                continue
+            seen.add(key)
+            dedup.append((title, lvl))
+        dedup = self._drop_outline_title_heading(dedup)
+        return dedup
+
+    def _extract_headings(self, outline_text: str, max_headings: Optional[int] = None) -> List[str]:
+        titles = [t for t, _ in self._extract_headings_with_levels(outline_text)]
+        if max_headings is None:
+            return titles
+        return titles[:max_headings]
+
+    def _drop_outline_title_heading(self, heading_items: List[tuple[str, int]]) -> List[tuple[str, int]]:
+        if len(heading_items) < 2:
+            return heading_items
+        first_title, first_level = heading_items[0]
+        has_outline_title_tag = bool(re.search(r"(报告大纲|大纲|提纲)$", first_title.strip(), flags=re.IGNORECASE))
+        if first_level == 1 and has_outline_title_tag:
+            return heading_items[1:]
+        return heading_items
+
+    def _apply_depth_limits(
+        self,
+        heading_items: List[tuple[str, int]],
+        depth_cfg: Dict[str, Any],
+    ) -> List[tuple[str, int]]:
+        if not heading_items:
+            return heading_items
+        if heading_items and not any(lvl == 1 for _, lvl in heading_items):
+            min_level = min(lvl for _, lvl in heading_items)
+            if min_level > 1:
+                heading_items = [(title, max(1, lvl - min_level + 1)) for title, lvl in heading_items]
+
+        max_total = int(depth_cfg.get("max_total_headings", len(heading_items)))
+        max_l2 = int(depth_cfg.get("max_level2_per_l1", 99))
+        max_l3 = int(depth_cfg.get("max_level3_per_l2", 99))
+
+        limited: List[tuple[str, int]] = []
+        current_l1 = ""
+        current_l2 = ""
+        l2_count: Dict[str, int] = {}
+        l3_count: Dict[str, int] = {}
+
+        for heading, level in heading_items:
+            lvl = min(max(level, 1), 3)
+            if lvl == 1:
+                current_l1 = heading
+                current_l2 = ""
+                l2_count.setdefault(current_l1, 0)
+                limited.append((heading, 1))
+            elif lvl == 2:
+                if not current_l1:
+                    continue
+                if l2_count.get(current_l1, 0) >= max_l2:
+                    continue
+                l2_count[current_l1] = l2_count.get(current_l1, 0) + 1
+                current_l2 = f"{current_l1}::{heading}"
+                l3_count.setdefault(current_l2, 0)
+                limited.append((heading, 2))
+            else:
+                if not current_l1 or not current_l2:
+                    continue
+                if l3_count.get(current_l2, 0) >= max_l3:
+                    continue
+                l3_count[current_l2] = l3_count.get(current_l2, 0) + 1
+                limited.append((heading, 3))
+
+            if len(limited) >= max_total:
+                break
+
+        return limited
+
+    def _ensure_min_outline_detail(
+        self,
+        heading_items: List[tuple[str, int]],
+        depth_cfg: Dict[str, Any],
+    ) -> List[tuple[str, int]]:
+        if not heading_items:
+            return heading_items
+        if len(heading_items) >= 10 and any(lvl >= 2 for _, lvl in heading_items):
+            return heading_items
+
+        min_l1 = int(depth_cfg.get("level1_range", (3, 4))[0])
+        existing_l1 = [h for h, lvl in heading_items if lvl == 1]
+        missing = max(0, min_l1 - len(existing_l1))
+        if missing <= 0:
+            return heading_items
+
+        fallback_l1 = [
+            "研究背景与问题定义",
+            "理论基础与关键概念",
+            "方法与技术路线",
+            "实验/案例与结果分析",
+            "讨论与局限性",
+            "结论与未来工作",
+        ]
+        used = set(existing_l1)
+        enriched = list(heading_items)
+        for title in fallback_l1:
+            if missing <= 0:
+                break
+            if title in used:
+                continue
+            enriched.append((title, 1))
+            used.add(title)
+            missing -= 1
+        return enriched
+
+    def _number_headings(self, heading_items: List[tuple[str, int]]) -> List[tuple[str, int, str]]:
+        numbered: List[tuple[str, int, str]] = []
+        c1 = c2 = c3 = 0
+        for title, level in heading_items:
+            lvl = min(max(level, 1), 3)
+            if lvl == 1:
+                c1 += 1
+                c2 = 0
+                c3 = 0
+                prefix = f"{c1}"
+            elif lvl == 2:
+                if c1 == 0:
+                    c1 = 1
+                c2 += 1
+                c3 = 0
+                prefix = f"{c1}.{c2}"
+            else:
+                if c1 == 0:
+                    c1 = 1
+                if c2 == 0:
+                    c2 = 1
+                c3 += 1
+                prefix = f"{c1}.{c2}.{c3}"
+            numbered.append((title, lvl, f"{prefix} {title}"))
+        return numbered
+
+    def _select_references_for_heading(self, heading: str, refs: List[Dict[str, str]], top_k: int = 10) -> List[Dict[str, str]]:
+        tokens = set(re.findall(r"[\w\u4e00-\u9fff]+", heading.lower()))
+        scored = []
+        for r in refs:
+            text = f"{r['title']} {r['authors']}".lower()
+            score = sum(1 for t in tokens if t in text)
+            scored.append((score, r))
+        scored.sort(key=lambda x: x[0], reverse=True)
+        filtered = [r for s, r in scored if s > 0][:top_k]
+        return filtered if filtered else refs[:top_k]
+
+    def _generate_keywords(self, abstract_text: str) -> str:
+        prompt = (
+            f"From the abstract below, provide 5-8 thesis keywords in {self.language}. "
+            f"Return one line only, separated by Chinese semicolon '；'. "
+            f"Do not output reasoning or commentary.\n\n{abstract_text}"
+        )
+        out = self._gen(prompt, phase="translate")
+        line = self._extract_single_line_answer(out, "")
+        return line if line else "固态变压器；绝缘封装；绝缘材料；热寿命；磁寿命"
+
+    def _build_search_query(self, translated_topic: str) -> str:
+        """Build a compact English search query to improve Crossref relevance."""
+        prompt = (
+            "Convert the topic below into a concise academic search query (8-15 keywords) for scholarly databases. "
+            "Keep only domain-critical technical nouns and phrase-level terms, remove broad generic words.\n"
+            "Output one line only. Do not include reasoning, explanations, or analysis.\n\n"
+            f"{translated_topic}"
+        )
+        raw = self._gen(prompt, phase="search_query")
+        q = self._extract_single_line_answer(raw, "")
+        q = re.sub(r"[\[\]\(\)\"“”‘’`]", " ", q)
+        q = q.replace(",", " ")
+        q = re.sub(r"\s+", " ", q).strip()
+        if q:
+            tokens = []
+            seen = set()
+            stop_q = {"the", "and", "with", "for", "from", "using", "based", "study", "analysis", "current", "main"}
+            for tok in re.findall(r"[a-zA-Z0-9\-]+", q.lower()):
+                if tok in stop_q:
+                    continue
+                if tok in seen:
+                    continue
+                seen.add(tok)
+                tokens.append(tok)
+                if len(tokens) >= 12:
+                    break
+            q = " ".join(tokens) if tokens else q
+        if not q:
+            return translated_topic
+        return q
+
+    def _decompose_focus_keywords(self, focus_text: str, max_k: int = 8) -> List[str]:
+        tokens = re.findall(r"[a-zA-Z]{3,}|[\u4e00-\u9fff]{2,}", (focus_text or "").lower())
+        stop = {"current", "main", "technology", "technologies", "issues", "problem", "analysis", "improvement", "pathways"}
+        out: List[str] = []
+        seen = set()
+        for t in tokens:
+            if t in stop or t in seen:
+                continue
+            seen.add(t)
+            out.append(t)
+            if len(out) >= max_k:
+                break
+        return out
+
+    def _retrieve_with_retries(
+        self,
+        query_seed: str,
+        topic: str,
+        focus_domain: str,
+        target_count: int,
+        stage_name: str,
+        research_depth: str = "standard",
+        year_from: int = 2021,
+        year_to: int = 2025,
+        focus_keywords: Optional[List[str]] = None,
+        search_round_decision_callback: SearchRoundDecisionCallback = None,
+        log_callback: LogCallback = None,
+    ) -> tuple[List[Paper], float, float, int]:
+        """
+        多轮检索 + 注意力关键词扩展 + 融合评分。
+        仅在完成多轮检索后，才会根据最终强相关文献数量决定是否终止。
+        """
+        depth_key = (research_depth or "standard").strip().lower()
+        max_rounds = 10
+        min_rounds_before_gate = 3
+        min_round_recall = 20
+        query_variants = [
+            self._build_search_query(query_seed),
+            self._build_search_query(f"{query_seed}; keywords: dielectric insulation reliability partial discharge"),
+            self._build_search_query(f"{query_seed}; keywords: high voltage power electronics encapsulation aging"),
+        ]
+        if focus_keywords:
+            query_variants.append(self._build_search_query(f"{topic}; {' '.join(focus_keywords[:6])}; insulation transformer reliability"))
+            query_variants.append(self._build_search_query(f"{topic}; {' '.join(focus_keywords[:8])}; failure mode diagnostics lifetime"))
+        diversification_suffixes = [
+            "benchmark reliability validation",
+            "materials lifetime thermal magnetic",
+            "partial discharge diagnostics fault",
+            "packaging insulation design optimization",
+        ]
+
+        merged_candidates: List[Paper] = []
+        seen_keys = set()
+        used_queries = set()
+        cumulative_strong: Dict[str, Paper] = {}
+        cumulative_selected: Dict[str, Paper] = {}
+        best = ([], 0.0, 0.0, 0)  # papers, avg, strong_ratio, strong_count
+
+        def _query_key(text: str) -> str:
+            return re.sub(r"[^a-z0-9\u4e00-\u9fff]+", "", (text or "").lower())
+
+        def _paper_key(p: Paper) -> str:
+            return (p.doi or p.title).strip().lower()
+
+        def _merge_with_cumulative_papers(limit: int) -> List[Paper]:
+            merged: List[Paper] = []
+            seen = set()
+            for p in cumulative_strong.values():
+                key = _paper_key(p)
+                if key and key not in seen:
+                    merged.append(p)
+                    seen.add(key)
+            for p in cumulative_selected.values():
+                key = _paper_key(p)
+                if key and key not in seen:
+                    merged.append(p)
+                    seen.add(key)
+                if len(merged) >= limit:
+                    break
+            return merged[:limit]
+
+        round_idx = 0
+        while round_idx < max_rounds:
+            if round_idx >= len(query_variants):
+                attention_terms = self._extract_attention_terms(merged_candidates, topic, focus_domain, top_k=6)
+                if attention_terms:
+                    query_variants.append(
+                        self._build_search_query(
+                            f"{query_seed}; round {round_idx + 1}; attention keywords: {' '.join(attention_terms)}"
+                        )
+                    )
+                else:
+                    suffix = diversification_suffixes[round_idx % len(diversification_suffixes)]
+                    query_variants.append(
+                        self._build_search_query(f"{query_seed}; round {round_idx + 1}; latest review methods {suffix}")
+                    )
+
+            q = query_variants[round_idx]
+            if _query_key(q) in used_queries:
+                suffix = diversification_suffixes[round_idx % len(diversification_suffixes)]
+                q = self._build_search_query(
+                    f"{query_seed}; force diversification round {round_idx + 1}; {suffix}"
+                )
+            used_queries.add(_query_key(q))
+            self._emit(f"[AcademicGOU] Search query({stage_name}#{round_idx + 1}): {q}", log_callback)
+            candidates, duplicate_hits = self._parallel_hybrid_search_with_crosscheck(
+                [q],
+                rows=max(target_count * 3, 60),
+                year_from=year_from,
+                year_to=year_to,
+                max_workers=5,
+            )
+            if duplicate_hits:
+                self._emit(
+                    f"[AcademicGOU] {stage_name}#{round_idx + 1} cross-check removed duplicates={duplicate_hits}",
+                    log_callback,
+                )
+
+            # Round-level fallback for low recall: gather at least ~20 raw papers per round.
+            per_round_keys = {(p.doi or p.title).strip().lower() for p in candidates if (p.doi or p.title).strip()}
+            if len(per_round_keys) < min_round_recall:
+                fallback_queries = [
+                    self._build_search_query(f"{topic} {focus_domain} recent methods review"),
+                    self._build_search_query(f"{topic} {focus_domain} reliability diagnostics benchmark"),
+                    self._build_search_query(f"{topic} {focus_domain} materials packaging insulation performance"),
+                ]
+                runnable_fallback = []
+                for bq in fallback_queries:
+                    if _query_key(bq) in used_queries:
+                        continue
+                    used_queries.add(_query_key(bq))
+                    runnable_fallback.append(bq)
+                if runnable_fallback:
+                    self._emit(
+                        f"[AcademicGOU] Search query({stage_name}#{round_idx + 1}) low recall={len(per_round_keys)}; "
+                        f"run {len(runnable_fallback)} companion queries in parallel",
+                        log_callback,
+                    )
+                    extra, extra_dup = self._parallel_hybrid_search_with_crosscheck(
+                        runnable_fallback,
+                        rows=max(target_count * 2, 40),
+                        year_from=year_from,
+                        year_to=year_to,
+                        max_workers=5,
+                    )
+                    candidates.extend(extra)
+                    for p in extra:
+                        key = (p.doi or p.title).strip().lower()
+                        if key:
+                            per_round_keys.add(key)
+                    if extra_dup:
+                        self._emit(
+                            f"[AcademicGOU] {stage_name}#{round_idx + 1} companion cross-check removed duplicates={extra_dup}",
+                            log_callback,
+                        )
+
+            newly_added = 0
+            for p in candidates:
+                key = (p.doi or p.title).strip().lower()
+                if not key or key in seen_keys:
+                    continue
+                seen_keys.add(key)
+                merged_candidates.append(p)
+                newly_added += 1
+            self._emit(
+                f"[AcademicGOU] {stage_name}#{round_idx + 1} raw_unique={len(per_round_keys)} newly_merged={newly_added} total_merged={len(merged_candidates)}",
+                log_callback,
+            )
+            if newly_added == 0 and round_idx + 1 < max_rounds:
+                suffix = diversification_suffixes[(round_idx + 1) % len(diversification_suffixes)]
+                forced_q = self._build_search_query(
+                    f"{query_seed}; zero-new-results at round {round_idx + 1}; force new direction {suffix}"
+                )
+                query_variants.append(forced_q)
+                self._emit(
+                    f"[AcademicGOU] {stage_name}#{round_idx + 1} detected no new papers; injected diversified query for next round.",
+                    log_callback,
+                )
+
+            papers, avg_rel, strong_ratio, strong_count, strong_papers = self._filter_relevant_papers(
+                merged_candidates,
+                topic=topic,
+                focus_domain=focus_domain,
+                target_count=target_count,
+                log_prefix=stage_name,
+                log_callback=log_callback,
+            )
+            for p in papers:
+                key = _paper_key(p)
+                if key:
+                    cumulative_selected[key] = p
+            for p in strong_papers:
+                key = _paper_key(p)
+                if key:
+                    cumulative_strong[key] = p
+            effective_papers = _merge_with_cumulative_papers(target_count)
+            total_strong_found = len(cumulative_strong)
+            selected_strong_count = min(total_strong_found, len(effective_papers))
+            effective_strong_ratio = (selected_strong_count / len(effective_papers) * 100.0) if effective_papers else 0.0
+            self._emit(
+                f"[AcademicGOU] {stage_name}#{round_idx + 1} cumulative_strong={len(cumulative_strong)} "
+                f"effective_selected={len(effective_papers)} cumulative_pool={len(cumulative_selected)}",
+                log_callback,
+            )
+
+            if total_strong_found > best[3] or (total_strong_found == best[3] and avg_rel > best[1]):
+                best = (effective_papers, avg_rel, effective_strong_ratio, total_strong_found)
+
+            strong_target = max(1, math.ceil(target_count * 0.8))
+            rounds_done = round_idx + 1
+            if (
+                rounds_done >= min_rounds_before_gate
+                and effective_papers
+                and avg_rel >= 80
+                and effective_strong_ratio >= 80
+                and total_strong_found >= strong_target
+            ):
+                self._emit(
+                    f"[AcademicGOU] {stage_name} retrieval passed after {rounds_done} rounds.",
+                    log_callback,
+                )
+                return effective_papers, avg_rel, effective_strong_ratio, total_strong_found
+
+            # For standard/deep, allow user decision in-loop when paper count is still below target.
+            should_prompt_continue = rounds_done >= 10 and ((rounds_done - 10) % 5 == 0)
+            if should_prompt_continue and len(effective_papers) < target_count:
+                hint = (
+                    f"{stage_name} 第 {rounds_done} 轮后仍未达到论文目标量："
+                    f"{len(effective_papers)}/{target_count}。"
+                    f"可选：stop(停止生成) / continue(继续搜索) / skip(跳过搜索进入下一步)。"
+                )
+                self._emit(f"[AcademicGOU] {hint}", log_callback)
+                if search_round_decision_callback:
+                    action = (search_round_decision_callback(hint) or "continue").strip().lower()
+                    if action == "stop":
+                        raise ValueError(
+                            f"{stage_name} retrieval stopped by user at round {rounds_done}: papers {len(effective_papers)}/{target_count}"
+                        )
+                    if action == "skip":
+                        self._emit(
+                            f"[AcademicGOU] {stage_name} retrieval skipped by user at round {rounds_done}.",
+                            log_callback,
+                        )
+                        return best
+                    self._emit(f"[AcademicGOU] {stage_name} retrieval user decision: continue searching.", log_callback)
+                    max_rounds += 5
+            round_idx += 1
+
+        self._emit(
+            f"[AcademicGOU] {stage_name} retrieval exhausted {max_rounds} rounds and will use best merged result.",
+            log_callback,
+        )
+        return best
+
+    def _parallel_hybrid_search_with_crosscheck(
+        self,
+        queries: List[str],
+        rows: int,
+        year_from: int,
+        year_to: int,
+        max_workers: int = 5,
+    ) -> tuple[List[Paper], int]:
+        """Run hybrid_search_recent in parallel and cross-validate duplicate papers."""
+        results: List[Paper] = []
+        if not queries:
+            return results, 0
+        with ThreadPoolExecutor(max_workers=max_workers) as pool:
+            futs = [pool.submit(hybrid_search_recent, q, rows=rows) for q in queries]
+            for fut in as_completed(futs):
+                try:
+                    papers = fut.result() or []
+                except Exception:
+                    continue
+                for p in papers:
+                    if p.year and not (year_from <= int(p.year) <= year_to):
+                        continue
+                    results.append(p)
+        deduped: List[Paper] = []
+        seen = set()
+        duplicate_hits = 0
+        for p in results:
+            key = (p.doi or p.title).strip().lower()
+            if not key:
+                continue
+            if key in seen:
+                duplicate_hits += 1
+                continue
+            seen.add(key)
+            deduped.append(p)
+        return deduped, duplicate_hits
+
+    def _extract_attention_terms(
+        self,
+        papers: List[Paper],
+        topic: str,
+        focus_domain: str,
+        top_k: int = 6,
+    ) -> List[str]:
+        """从已检索候选中提取高频领域词，作为下一轮检索的注意力关键词。"""
+        stop_tokens = {
+            "state", "material", "materials", "system", "study", "analysis",
+            "research", "model", "approach", "method", "enhanced", "performance",
+            "with", "from", "using", "based", "towards", "review", "recent",
+        }
+        base_tokens = set(
+            re.findall(r"[a-zA-Z]{4,}|[一-鿿]{2,}", f"{topic} {focus_domain}".lower())
+        )
+        token_freq: Dict[str, int] = {}
+        for p in papers:
+            text = f"{p.title} {p.venue}".lower()
+            tokens = set(re.findall(r"[a-zA-Z]{4,}|[一-鿿]{2,}", text))
+            for t in tokens:
+                if t in stop_tokens or len(t) < 4:
+                    continue
+                if t in base_tokens:
+                    token_freq[t] = token_freq.get(t, 0) + 2
+                else:
+                    token_freq[t] = token_freq.get(t, 0) + 1
+        ranked = sorted(token_freq.items(), key=lambda x: x[1], reverse=True)
+        return [t for t, _ in ranked[:top_k]]
+
+    def _filter_relevant_papers(
+        self,
+        papers: List[Paper],
+        topic: str,
+        focus_domain: str,
+        target_count: int,
+        log_prefix: str,
+        log_callback: LogCallback = None,
+    ) -> tuple[List[Paper], float, float, int, List[Paper]]:
+        stop_tokens = {
+            "state", "material", "materials", "system", "study", "analysis",
+            "research", "model", "approach", "method", "enhanced", "performance",
+        }
+        topic_tokens = {
+            t for t in re.findall(r"[a-zA-Z]{4,}|[\u4e00-\u9fff]{2,}", topic.lower())
+            if t not in stop_tokens
+        }
+        domain_tokens = {
+            t for t in re.findall(r"[a-zA-Z]{4,}|[\u4e00-\u9fff]{2,}", focus_domain.lower())
+            if t not in stop_tokens
+        }
+        if not domain_tokens:
+            domain_tokens = {
+                "transformer", "solid-state", "insulation", "dielectric",
+                "packaging", "power", "electronic", "materials", "lifetime",
+                "thermal", "magnetic", "partial", "discharge",
+            }
+
+        domain_phrases = [
+            phrase.strip().lower()
+            for phrase in re.split(r"[,;|/]+", focus_domain)
+            if phrase.strip()
+        ]
+        stage_key = (log_prefix or "").strip().lower()
+        is_focus = stage_key.startswith("focus")
+        # Some callers label the primary stream as "standard" instead of "mainstream".
+        is_mainstream = stage_key.startswith("mainstream") or stage_key.startswith("standard")
+        is_primary_stage = is_mainstream or is_focus
+        focus_core_terms = [
+            "transformer", "converter", "solid-state", "power electronic", "high-voltage", "hvdc",
+            "insulation", "dielectric", "partial discharge", "electrical insulation", "mosfet", "igbt", "winding",
+        ]
+        unrelated_terms = [
+            "fake news", "low-light", "multilingual", "wayang", "curcumin", "food", "heritage", "rocket motors",
+            "microwave absorption", "character preservation", "solid electrolyte",
+        ]
+
+        scored = []
+        for p in papers:
+            text = f"{p.title} {p.venue}".lower()
+            has_insul = any(k in text for k in ["insulation", "dielectric", "partial discharge", "electrical insulation"])
+            has_power = any(k in text for k in ["transformer", "converter", "power electronic", "high-voltage", "hvdc", "solid-state transformer"])
+            has_material_life = any(k in text for k in ["aging", "lifetime", "thermal", "magnetic", "epoxy", "polymer", "resin"])
+            core_hits = sum(1 for t in focus_core_terms if t in text)
+            unrelated_hits = sum(1 for t in unrelated_terms if t in text)
+
+            topic_overlap = sum(1 for t in topic_tokens if t in text)
+            domain_overlap = sum(1 for t in domain_tokens if t in text)
+            phrase_hits = sum(1 for ph in domain_phrases if len(ph) >= 4 and ph in text)
+
+            # Constraint gate:
+            # 1) remove obvious unrelated transformer-domain false positives.
+            if unrelated_hits > 0 and core_hits < 3:
+                continue
+            # 2) primary retrieval stages (mainstream/focus) share the same core-signal threshold.
+            if is_primary_stage and core_hits < 2:
+                continue
+            # 3) insulation/dielectric domain keeps stronger denoise;
+            # 4) other user-given domains must hit domain tokens/phrases to remain effective.
+            if "insulation" in focus_domain.lower() or "dielectric" in focus_domain.lower():
+                if not (has_insul and (has_power or has_material_life)):
+                    continue
+            elif focus_domain.strip():
+                if domain_overlap <= 0 and phrase_hits <= 0:
+                    continue
+            else:
+                if not any(core in text for core in ["transformer", "insulation", "dielectric", "partial discharge"]):
+                    continue
+
+            base = 55
+            if has_insul and has_power:
+                base = 85
+            elif has_insul and has_material_life:
+                base = 82
+            elif has_insul:
+                base = 70
+            if is_mainstream and core_hits >= 3:
+                base = max(base, 78)
+
+            if is_primary_stage and has_insul and has_power:
+                base = max(base, 88)
+            rel_score = min(
+                100.0,
+                base + topic_overlap * 3 + domain_overlap * 5 + phrase_hits * 8 + core_hits * 6,
+            )
+            scored.append((rel_score, p))
+
+        # Fallback: if strict domain gate returns too few papers (e.g. first round always ~9),
+        # relax the gate once to avoid under-retrieval while keeping domain signal in score.
+        min_expected = max(12, target_count // 2)
+        if len(scored) < min_expected:
+            self._emit(
+                f"[Relevance/{log_prefix}] strict gate kept only {len(scored)} papers; relaxing gate for recall.",
+                log_callback,
+            )
+            relaxed: List[tuple[float, Paper]] = []
+            for p in papers:
+                text = f"{p.title} {p.venue}".lower()
+                has_insul = any(k in text for k in ["insulation", "dielectric", "partial discharge", "electrical insulation"])
+                has_power = any(k in text for k in ["transformer", "converter", "power electronic", "high-voltage", "hvdc", "solid-state transformer"])
+                has_material_life = any(k in text for k in ["aging", "lifetime", "thermal", "magnetic", "epoxy", "polymer", "resin"])
+                topic_overlap = sum(1 for t in topic_tokens if t in text)
+                domain_overlap = sum(1 for t in domain_tokens if t in text)
+                phrase_hits = sum(1 for ph in domain_phrases if len(ph) >= 4 and ph in text)
+                core_hits = sum(1 for t in focus_core_terms if t in text)
+                unrelated_hits = sum(1 for t in unrelated_terms if t in text)
+
+                if unrelated_hits > 0 and core_hits < 3:
+                    continue
+                if is_primary_stage:
+                    if core_hits < 2 or (topic_overlap + domain_overlap + phrase_hits) < 2:
+                        continue
+                    if "insulation" in focus_domain.lower() or "dielectric" in focus_domain.lower():
+                        if not (has_insul and (has_power or has_material_life)):
+                            continue
+                elif topic_overlap <= 0 and domain_overlap <= 0 and phrase_hits <= 0:
+                    continue
+                rel_score = min(100.0, 48 + topic_overlap * 4 + domain_overlap * 5 + phrase_hits * 8 + core_hits * 6)
+                relaxed.append((rel_score, p))
+            if relaxed:
+                scored = relaxed
+
+        # Recall boost: ensure enough per-round selected papers (e.g. >=20) for downstream accumulation.
+        min_selected_target = min(20, target_count)
+        if len(scored) < min_selected_target:
+            self._emit(
+                f"[Relevance/{log_prefix}] selected {len(scored)} papers < target {min_selected_target}; applying recall boost.",
+                log_callback,
+            )
+            existing_keys = {(p.doi or p.title).strip().lower() for _, p in scored}
+            boosted: List[tuple[float, Paper]] = list(scored)
+            for p in papers:
+                key = (p.doi or p.title).strip().lower()
+                if not key or key in existing_keys:
+                    continue
+                text = f"{p.title} {p.venue}".lower()
+                has_insul = any(k in text for k in ["insulation", "dielectric", "partial discharge", "electrical insulation"])
+                has_power = any(k in text for k in ["transformer", "converter", "power electronic", "high-voltage", "hvdc", "solid-state transformer"])
+                has_material_life = any(k in text for k in ["aging", "lifetime", "thermal", "magnetic", "epoxy", "polymer", "resin"])
+                core_hits = sum(1 for t in focus_core_terms if t in text)
+                unrelated_hits = sum(1 for t in unrelated_terms if t in text)
+                if unrelated_hits > 0 and core_hits < 3:
+                    continue
+                topic_overlap = sum(1 for t in topic_tokens if t in text)
+                domain_overlap = sum(1 for t in domain_tokens if t in text)
+                phrase_hits = sum(1 for ph in domain_phrases if len(ph) >= 4 and ph in text)
+                broad_signal = has_insul or has_power or core_hits > 0 or (topic_overlap + domain_overlap + phrase_hits) > 0
+                if not broad_signal:
+                    continue
+                rel_score = min(100.0, 52 + topic_overlap * 3 + domain_overlap * 4 + phrase_hits * 6 + core_hits * 5)
+                boosted.append((rel_score, p))
+                existing_keys.add(key)
+                if len(boosted) >= min_selected_target:
+                    break
+            scored = boosted
+
+        scored.sort(key=lambda x: x[0], reverse=True)
+        min_keep_score = 70.0 if is_primary_stage else 60.0
+        kept = [item for item in scored if item[0] >= min_keep_score]
+        min_selected_target = min(20, target_count)
+        if len(kept) < min_selected_target:
+            kept = [item for item in scored if item[0] >= 55.0]
+        selected = (kept if kept else scored)[:target_count]
+        if not selected:
+            return [], 0.0, 0.0, 0, []
+
+        for rel, p in selected:
+            self._emit(
+                f"[Relevance/{log_prefix}] {rel:.1f}% | {p.title[:120]} | DOI={p.doi or 'N/A'}",
+                log_callback,
+            )
+        avg_rel = sum(r for r, _ in selected) / len(selected)
+        strong_ratio = sum(1 for r, _ in selected if r >= 80) / len(selected) * 100
+        strong_count = sum(1 for r, _ in selected if r >= 80)
+        strong_papers = [p for r, p in scored if r >= 80]
+        self._emit(
+            f"[Relevance/{log_prefix}] avg={avg_rel:.1f}% | strong(>=80%)={strong_ratio:.1f}% | "
+            f"strong_count={strong_count}/{len(selected)}",
+            log_callback,
+        )
+
+        # gate: 强相关文献占比>80% 才继续
+        return [p for _, p in selected], avg_rel, strong_ratio, strong_count, strong_papers

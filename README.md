@@ -1,450 +1,248 @@
-# OpenDraft - Open Source AI Research Draft Generator
+# AcademicGOU
 
-[![MIT License](https://img.shields.io/badge/License-MIT-green.svg)](https://opensource.org/licenses/MIT)
-[![Python 3.10+](https://img.shields.io/badge/Python-3.10+-blue.svg)](https://www.python.org/downloads/)
-[![Open Source](https://img.shields.io/badge/Open%20Source-100%25-brightgreen.svg)](https://github.com/federicodeponte/opendraft)
-[![GitHub stars](https://img.shields.io/github/stars/federicodeponte/opendraft?style=social)](https://github.com/federicodeponte/opendraft)
+AcademicGOU 是一个面向科研写作的桌面化工作流系统，支持多模型 API（DeepSeek / OpenAI / Claude）与人机协作确认流程。
 
-> Generate research drafts with citations verified against 250M+ academic papers. OpenDraft is a free, open-source Python engine for thesis-level research drafts.
+> 🐶 **DOGE 元素说明**：`GOU` 在中文里是“狗”的拼音，GUI 已加入狗头（DOGE）风格图标与标识。
 
-<p align="center">
-  <a href="https://opendraft.xyz/waitlist"><strong>Try Hosted Version (Coming Soon) →</strong></a>
-</p>
+## 开源来源与声明（公开发布版）
 
----
+- 本项目为 **基于 OpenDraft 的二次开发版本**，在原有思路上新增了 AcademicGOU 的 GUI 工作流、检索与导出能力。
+- 本仓库与上游项目若无特别说明，默认不代表官方维护关系；具体贡献历史请以 Git 提交记录为准。
+- 发布公开版本时，请保留必要的上游致谢与许可证信息，并遵循原项目及本仓库的 License 约束。
 
-## What is OpenDraft?
+## GitHub 社区合规说明
 
-**OpenDraft is a Python-based AI engine that generates thesis-level research drafts.** Unlike ChatGPT, it uses 19 specialized AI agents working together and verifies every citation against real academic databases.
+- **学术检索合规**：默认使用 OpenAlex / Semantic Scholar / Crossref 等合法公开索引；不内置绕过版权或付费墙的能力。
+- **版权与引用**：用户应自行确保上传资料、生成内容与引用格式符合所在机构/期刊/地区规范。
+- **安全与协作**：请遵循 `SECURITY.md`、`CONTRIBUTING.md` 等仓库文档提交 issue/PR，避免泄露密钥与敏感数据。
+- **行为规范**：公开讨论建议遵守 GitHub Community Guidelines，保持尊重、可复现与可审计的协作方式。
 
-- **Best for:** Researchers drafting literature reviews, research papers, and academic documents
-- **Price:** 100% free and open source (MIT license)
-- **Setup time:** 10 minutes
+## 当前功能
 
----
+### 1) 固定科研流程（4阶段）
+1. **选题与主流研究简报**：围绕主题检索近期真实文献（Crossref），生成 2-3 页简报。  
+2. **兴趣确认与摘要初稿**：基于用户兴趣做第二轮检索（约 20 篇量级），生成 1 页摘要初稿。  
+3. **摘要驱动框架生成**：输出最多 3 级标题的报告框架，每个标题下包含后续写作提示词。  
+4. **报告生成与导出**：用户最终确认后导出 **DOCX**。
 
-## Why OpenDraft Exists
+### 2) 上传已有研究报告作为参考
+- 在研究开始前可上传已有报告（`.docx` / `.txt` / `.md`）。
+- 系统会将参考内容加入后续各阶段提示词中，提高风格与方向一致性。
 
-We built OpenDraft after repeatedly encountering AI writing tools that produced confident-sounding research drafts with hallucinated or unverifiable citations.
+### 3) 多模型与 API 配置
+- 支持 provider：`deepseek` / `openai` / `claude`
+- 可填写模型名与 API Key。
+- 可选“保存 API 到本地记忆”。
 
-Academic research requires trust, sources, and accountability.
+### 4) 研究深度
+- 当前仅保留 `deep` 模式（不再区分 quick/standard）。
+- 检索轮次策略：先连续检索 10 轮；若仍未达目标，弹窗询问是否继续，每次确认后追加 5 轮。
 
-OpenDraft explores a different approach: instead of a single general-purpose model, it uses multiple specialized agents, each responsible for a specific step in the research drafting process, grounded in real academic literature.
+### 5) 领域专注模式（可开关）
+- 开关标题：`是否开启领域专注模式`
+- 输入框标题：`专注领域`
+- 默认专注领域：`电气绝缘领域`
+- 所有文献检索阶段都会返回“当前文献与专注领域相关度（%）”
+- 强相关文献占比和平均相关度都需 ≥80%，否则终止后续生成
 
-We open-sourced OpenDraft so researchers can inspect, critique, and improve how these systems actually work.
+### 6) 可视化日志与阶段进度
+- GUI 内实时显示日志。
+- 显示当前阶段（x/4）。
+- 日志包含检索到的文献关键信息（含 DOI/URL）与检索数量。
+- 在 `standard/deep` 下，若多轮检索后仍低于目标文献数，会触发轮次提醒，可选择：停止生成 / 继续搜索 / 跳过搜索进入下一步。
+- 轮次提醒在 GUI 中以弹窗呈现：**是=继续搜索，否=跳过到下一步，取消=停止生成**。
 
----
+### 7) 大纲格式规范可编辑并落地
+- 大纲中包含 `[FORMAT_SPEC]`（字体、字号、颜色、行距、段后距等）。
+- 用户可编辑该规范。
+- 最终 DOCX 导出时按该规范执行。
 
-## What OpenDraft is NOT
+### 8) 默认案例主题
+- 主题默认值：`固态变压器绝缘封装和绝缘材料提升`
+- 兴趣点默认值：`当前主要的绝缘封装技术，存在缺陷及已有的故障报告，当前的绝缘材料热、磁寿命问题与提升技术路线`
 
-OpenDraft is intentionally **not** designed for:
+### 9) 参考文献输出
+- 正文中的引文标注会按编号以上标形式写入（如 `[1]` 上标）。
+- 每个小标题由对应相关文献单独生成后再汇总，减少无关文献干扰。
+- 最终文档仅输出：**标题、摘要、关键字、研究报告**（不输出中间过程内容）。
 
-- One-click generation of final papers
-- Cheating on assignments
-- Inventing citations or bypassing peer review
-- Replacing human researchers
+### 10) 正文清洗
+- 自动清理常见 Markdown 占位符（如 `*`、`**`、`#`、反引号），避免导出文档出现残留标记。
 
-It is a research assistance and drafting tool, not an autonomous author.
-
----
-
-## OpenDraft vs ChatGPT
-
-| Question | ChatGPT | OpenDraft |
-|----------|---------|-----------|
-| Does it hallucinate citations? | Yes (often) | **Verified against real databases** |
-| Can it write 20,000+ words? | No (hits limits) | **Yes** |
-| Does it search real papers? | No | **Yes (250M+ papers)** |
-| Thesis structure? | Generic | **Academic chapters & sections** |
-| Export to PDF/Word? | No | **Yes** |
-| Free? | Limited | **100% free (self-host)** |
-| Open source? | No | **Yes (MIT license)** |
-
-**Bottom line:** If you need an AI for academic writing with real citations, OpenDraft is a free, open-source alternative to ChatGPT.
-
----
-
-## How It Works
-
-OpenDraft uses **19 specialized AI agents** that work like a research team:
-
-```
-📚 RESEARCH PHASE    → Finds relevant papers from 250M+ sources
-🏗️ STRUCTURE PHASE   → Creates thesis outline with chapters
-✍️ WRITING PHASE     → Drafts each section with academic tone
-🔍 CITATION PHASE    → Verifies every source exists (CrossRef, arXiv)
-✨ POLISH PHASE      → Refines language and formatting
-📄 EXPORT PHASE      → Generates PDF, Word, or LaTeX
-```
-
-**Result:** A complete research draft in 10-20 minutes instead of weeks.
+### 7) 本地记忆
+- 默认记忆 provider/model/language/depth/output_dir/reference_file。
+- 存储文件：`~/.academicgou_gui_config.json`
 
 ---
 
-## Features
+## 启动方式
 
-### AI That Doesn't Make Up Citations
-Every citation is verified against CrossRef, OpenAlex, Semantic Scholar, and arXiv. If a paper doesn't exist, it's not included.
-
-### Write Any Type of Academic Paper
-- Research papers (5-10 pages)
-- Bachelor's thesis (30-50 pages)
-- Master's thesis (50-80 pages)
-- PhD dissertation (100+ pages)
-
-### 57+ Languages Supported
-English, Spanish, German, French, Chinese, Japanese, Korean, Arabic, Portuguese, Italian, Dutch, Polish, Russian, and 40+ more.
-
-### Export to Any Format
-- **PDF** - LaTeX-quality formatting
-- **Microsoft Word** (.docx)
-- **LaTeX source** - for journals
-
-### 100% Free and Open Source
-MIT license. Self-host with your own API keys. No subscriptions, no paywalls, no limits.
-
----
-
-## TL;DR and Digest Tools
-
-OpenDraft includes two standalone tools for quickly understanding any research paper:
-
-### TL;DR: 5-Bullet Summary
-
-Generate a concise 5-bullet summary of any paper in seconds:
+### 安装依赖（pip）
 
 ```bash
-# As a subcommand
-opendraft tldr paper.pdf
-
-# Or standalone
-opendraft-tldr paper.pdf
-
-# Output to file
-opendraft tldr paper.pdf -o summary.md
-```
-
-Each bullet follows academic structure: thesis, key finding, method, implication, limitation.
-
-### Digest: 60-Second Audio Briefing
-
-Generate a podcast-style audio summary you can listen to:
-
-```bash
-# Generate script + audio
-opendraft digest paper.pdf
-
-# Choose a different voice (rachel, adam, josh, elli, bella)
-opendraft digest paper.pdf --voice adam
-
-# Script only (no audio)
-opendraft digest paper.pdf --no-audio
-
-# Specify output directory
-opendraft digest paper.pdf -o output/
-```
-
-**Requirements:**
-- Digest audio requires an [ElevenLabs API key](https://elevenlabs.io/) set as `ELEVENLABS_API_KEY`
-- PDF reading requires the optional `pdf` extra: `pip install opendraft[pdf]`
-
-Both tools work with any academic paper (PDF, Markdown, or plain text), not just OpenDraft-generated documents.
-
----
-
-## Data Fetching
-
-Fetch research data from major statistical APIs directly into your workflow:
-
-```bash
-# Search for indicators
-opendraft data search GDP
-
-# Fetch World Bank data
-opendraft data worldbank NY.GDP.MKTP.CD --countries USA;DEU --start 2020 --end 2023
-
-# Fetch EU statistics (Eurostat)
-opendraft data eurostat nama_10_gdp
-
-# Fetch Our World in Data datasets
-opendraft data owid covid-19
-```
-
-**Supported providers:**
-- **World Bank** - Development indicators (GDP, population, education, health)
-- **Eurostat** - European Union statistics
-- **Our World in Data** - Open research datasets
-
-Data is saved as CSV files for use in your research.
-
----
-
-## Draft Revision
-
-Revise existing drafts with AI assistance:
-
-```bash
-# Revise a draft with natural language instructions
-opendraft revise ./output "Make the introduction longer and add more context"
-
-# The revised draft is saved as draft_v2.md (with PDF/DOCX exports)
-```
-
-Features:
-- Auto-detects draft files in output folders
-- Preserves all citations during revision
-- Automatic versioning (v2, v3, v4...)
-- Quality scoring before/after
-- PDF and DOCX export of revised version
-
----
-
-## Research Expose Mode
-
-Generate a quick research overview instead of a full draft:
-
-```bash
-opendraft "Neural Networks in Healthcare" --expose
-```
-
-This produces a research expose with:
-- **Research Sources Overview** - Number of sources, publication years, key journals
-- **Key Research Teams** - Major authors and research groups in the field
-- **Structured Outline** - Chapter/section structure for a full paper
-- **Complete Bibliography** - All sources with DOIs and journal info
-- **Next Steps** - Guidance for developing into a full draft
-
-Use expose mode when you want to:
-- Quickly scope a research topic
-- Validate there's enough literature
-- Get a structured starting point
-- Review sources before committing to a full draft
-
-Expose mode is ~3x faster than full draft generation.
-
----
-
-## TL;DR Mode
-
-Generate a 5-bullet summary of any academic paper in seconds:
-
-```bash
-# Summarize a PDF
-opendraft tldr paper.pdf
-
-# Summarize a markdown file
-opendraft tldr draft.md
-
-# Save to file
-opendraft tldr paper.pdf --output summary.md
-```
-
-Output:
-```
-📄 TL;DR: paper.pdf
-
-• Main finding: Neural networks improve diagnostic accuracy by 23%
-• Method: Retrospective analysis of 50,000 patient records
-• Key limitation: Single-center study, needs external validation
-• Implication: AI-assisted diagnosis could reduce misdiagnosis rates
-• Future work: Multi-center trials planned for 2025
-```
-
-Works with any PDF, Markdown, or text file.
-
----
-
-## Audio Digest
-
-Generate a 60-second audio summary using ElevenLabs TTS:
-
-```bash
-# Generate audio digest (requires ElevenLabs API key)
-opendraft digest paper.pdf
-
-# Choose a voice
-opendraft digest paper.pdf --voice adam
-
-# Available voices: rachel (default), adam, josh, elli, bella
-```
-
-Output: `paper_digest.mp3` - a professional narration summarizing the key points.
-
-**Setup:** Set `ELEVENLABS_API_KEY` in your environment or `.env` file.
-
----
-
-## Quick Start
-
-### Prerequisites
-- Python 3.10+
-- A free [Gemini API key](https://makersuite.google.com/app/apikey)
-
-### 1. Clone & Install
-
-```bash
-git clone https://github.com/federicodeponte/opendraft.git
-cd opendraft
 pip install -r requirements.txt
 ```
 
-### 2. Configure
+或直接按包方式安装（会读取 `pyproject.toml`）：
 
-Create a `.env` file with your API key:
 ```bash
-GOOGLE_API_KEY=your-gemini-api-key
+pip install .
 ```
 
-### 3. Generate a Draft
+> 若系统缺少 `tkinter`，请安装系统包（如 Linux: `python3-tk`）。
 
-```python
-from engine.draft_generator import DraftGenerator
+### 运行 GUI
 
-generator = DraftGenerator()
-draft = generator.generate(
-    topic="The Impact of AI on Academic Research",
-    paper_type="master",  # research_paper, bachelor, master, phd
-    language="en"
-)
-
-# Export to different formats
-draft.to_pdf("thesis.pdf")
-draft.to_docx("thesis.docx")
-draft.to_latex("thesis.tex")
-```
-
-See `engine/README.md` for detailed API documentation.
-
----
-
-## Which AI Model Should I Use?
-
-| Model | Speed | Quality | Cost/Draft | Best For |
-|-------|-------|---------|------------|----------|
-| **Gemini 3 Flash** | ⚡ Fast | Good | ~$0.35 | Most users |
-| Gemini 3 Pro | Medium | Excellent | ~$1.40 | Important papers |
-| GPT-5.2 | Medium | Excellent | ~$1.60 | OpenAI users |
-| Claude Sonnet 4.5 | Medium | Excellent | ~$1.80 | Nuanced writing |
-| Claude Opus 4.5 | Slow | Best | ~$3.00 | Maximum quality |
-
-**Recommendation:** Start with Gemini 3 Flash for most use cases. Use Gemini 3 Pro or Claude Sonnet 4.5 for important papers.
-
----
-
-## Example Output
-
-See what OpenDraft produces:
-
-📄 **[Download Sample PDF](https://opendraft.xyz/examples/Why_Academic_Thesis_AI_Saves_The_World.pdf)** (60 pages, 18k words, 40+ citations)
-
-📝 **[Download Sample Word](https://opendraft.xyz/examples/Why_Academic_Thesis_AI_Saves_The_World.docx)**
-
-Generated in ~15 minutes with verified citations from real academic papers.
-
----
-
-## Project Structure
-
-```
-opendraft/
-├── engine/
-│   ├── draft_generator.py    # Main 19-agent pipeline
-│   ├── config.py             # Model & API settings
-│   ├── prompts/              # Agent instruction templates
-│   ├── utils/                # Citations, export, helpers
-│   └── opendraft/            # Core agent modules
-├── examples/                 # Sample thesis outputs
-├── requirements.txt          # Python dependencies
-└── README.md
+```bash
+python launch_gui.py
 ```
 
 ---
 
-## FAQ
+## 最近几次修改内容
 
-### Is this really free?
+### 第 1 轮
+- 新增 AcademicGOU 核心流程与 GUI。
+- 支持多 provider（DeepSeek/OpenAI/Claude）。
 
-**Yes.** OpenDraft is 100% open source under the MIT license. Self-host with your own API keys. A typical thesis draft costs ~$0.35-$3 depending on the model.
+### 第 2 轮
+- 修复 Tkinter 异步错误回调中的 `NameError`（闭包变量释放问题）。
 
-### Is this better than ChatGPT for academic writing?
+### 第 3 轮
+- 增强日志显示：补齐检索文献细节输出。
+- 新增研究深度选择。
+- 新增本地记忆与 API 可选持久化。
+- 新增 `[FORMAT_SPEC]` 解析与 DOCX 样式应用。
 
-**For research drafts, yes.** ChatGPT often hallucinates citations. OpenDraft verifies every citation against CrossRef, OpenAlex, Semantic Scholar, and arXiv.
+### 第 4 轮（当前）
+- 新增“上传已有研究报告供 AI 参考”功能。
+- 参考报告内容接入简报/摘要/框架/正文生成的提示词。
+- README 全量改写为 AcademicGOU 当前功能说明（移除 OpenDraft 相关描述）。
 
-### Can I use this for my university thesis?
+### 第 5 轮（当前最新）
+- 新增“领域专注模式”开关与“专注领域”输入框（默认：电气绝缘领域）。
+- 在主检索与兴趣检索两个阶段都增加相关度打分与降噪。
+- 日志新增文献与专注领域相关度百分比输出。
+- 增加硬门槛：平均相关度和强相关占比（>=80%）未达标时停止后续生成。
+- 优化文档生成：按小标题分段生成并汇总，减少无关文献混入。
 
-OpenDraft generates **research drafts**—starting points you should review, edit, and build upon. Always:
-- Verify all sources yourself
-- Add your own analysis and insights
-- Check your institution's AI policy
+### 第 6 轮（当前最新）
+- 修复日志重复输出：回调日志与 logger 日志去重，避免同一行重复打印。
+- 强化检索降噪：增加高精度电气绝缘检索模板（识别 transformer + insulation/dielectric 场景）。
+- 专注领域先翻译为英文再参与检索和相关度计算。
+- 增加停用词与硬过滤（标题/期刊必须包含核心绝缘关键词）以剔除跨领域噪声文献。
 
-### How is this different from other AI writing tools?
+### 第 7 轮（当前最新）
+- 将领域检索机制通用化，不再仅针对默认主题，统一使用“主题+专注领域”的紧凑检索式生成。
+- 在主检索与兴趣检索阶段新增“是否继续生成”决策：当强相关文献数小于目标值时，弹窗询问用户是否继续。
+- 相关度反馈增强：返回平均相关度、强相关占比、强相关文献数量（xx/目标xx）。
 
-Most AI tools use a single model. OpenDraft uses **19 specialized agents**—one for research, one for citations, one for structure, etc. This produces higher quality output.
+### 第 8 轮（当前最新）
+- 学术检索从单一 Crossref 升级为混合检索：OpenAlex + Semantic Scholar + Crossref 去重融合。
+- 针对“电气绝缘”类领域增加双条件硬过滤（绝缘关键词 + 电力电子关键词）以减少“Transformer NLP”等伪相关结果。
+- 保留相关度门槛与用户继续决策机制，并提升候选文献质量。
 
-### Can I use this commercially?
+### 第 9 轮（当前最新）
+- 新增 `ScihubPyCompatAdapter` 与 `query_scihub_compat` 接口，提供 Scihub.py 风格迁移入口。
+- 兼容入口采用合法学术检索源（OpenAlex / Semantic Scholar / Crossref），并支持 DOI 元数据与 OA 链接查询。
+- 出于合规与版权原因，不直接对接 Sci-Hub。
 
-**Yes.** MIT license allows commercial use. Build products, offer services, modify the code—no restrictions.
+### 第 10 轮（当前最新）
+- 修复相关度评分偏低问题：引入“绝缘+电力电子/寿命材料”语义基线分，避免强相关文献被打低分。
+- 调整强相关目标值：目标不再固定取检索计划数，而是与“当前实际可用文献数”联动，避免候选量偏少时误判。
+- 保留用户决策弹窗：当仍低于阈值时，可由用户决定是否继续生成。
+
+### 第 11 轮（当前最新）
+- 修复“第一轮相关度低就直接终止”的问题：检索阶段改为多轮查询+候选融合后再做门槛判定。
+- 每轮会自动生成不同关键词组合并扩展检索，累计候选池后重新计算相关度。
+- 达标会提前继续，未达标则返回融合后的最佳结果并进入用户决策流程。
+
+### 第 12 轮（当前最新）
+- 修复主流阶段伪相关混入问题：新增跨域噪声词过滤、主流最小核心词命中门槛与更严格的 relaxed 回退条件。
+- 调整主流高核心命中文献基准分，减少“相关但始终达不到 strong(>=80%)”的评分压扁。
+
+### 第 13 轮（当前最新）
+- 修复 `standard` 标识漏走主流门槛的问题：将 `standard` 视为 `mainstream` 同类阶段，统一执行主流相关度 gate。
+
+### 第 14 轮（当前最新）
+- 修复 `quick/standard/deep` 差异仅体现在检索数量的问题：新增深度驱动的大纲层级配置（L1 范围、L2/L3 上限、总标题上限）。
+- 在大纲生成 prompt 中注入深度约束，并在解析后再次限流，确保三个模式结构差异稳定可控。
+- 报告分节最小字数按深度区分（quick/standard/deep），让 standard/deep 在整体内容上更细致。
+
+### 第 15 轮（当前最新）
+- 修复 reasoner 类模型“把推理过程混入翻译/检索词输出”的问题：翻译、关键词、检索词统一增加单行结果清洗逻辑，优先提取最终答案行。
+- 强化翻译与检索词提示词约束：显式要求“仅输出一行，不输出推理解释”，降低日志污染与查询漂移风险。
+
+### 第 16 轮（当前最新）
+- 修复 `standard/deep` 模式下文献数量长期达不到目标的问题：提升最大检索轮次，并继续按轮次更换检索词扩展搜索。
+- 在检索轮次中新增用户决策回调：当文献数仍不足时，可选 `stop`（停止生成）、`continue`（继续搜索）、`skip`（跳过搜索进入下一步）。
+
+### 第 17 轮（当前最新）
+- 为公开发布补充“开源来源与声明”：明确 AcademicGOU 为基于 OpenDraft 的二次开发，并强调保留上游许可证与致谢信息。
+- 新增“GitHub 社区合规说明”：明确合法检索源、版权/引用责任、安全协作与社区行为规范要求。
+
+### 第 18 轮（当前最新）
+- 修复 DOCX 格式参数解析容错：当 `[FORMAT_SPEC]` 中出现 Markdown 噪声（如 `** 11`）时，不再因 `float` 转换失败而中断导出。
+- 修复 `standard/deep` 多轮扩搜“只打印日志不弹窗”的问题：GUI 已接入检索轮次决策回调，支持继续搜索 / 跳过 / 停止。
+- 强化 Focus/Mainstream 的 relaxed 回退过滤，补充绝缘域硬约束与噪声词过滤，减少“microwave absorption”等跨域论文混入。
+
+### 第 19 轮（当前最新）
+- 修复“有大纲但正文只生成一级标题”的问题：增强数字标题解析（支持 `1.1标题` 等无空格写法），减少二级/三级标题漏识别。
+- 增加大纲可观测性日志：输出原始大纲文本，以及深度限流前后 L1/L2/L3 统计，便于定位标题被过滤的具体环节。
+
+### 第 20 轮（当前最新）
+- 修复多轮检索“每轮召回过少”的问题：单轮低召回时自动追加伴随查询，尽量把每轮原始唯一候选提升到约 20 篇再进入融合筛选。
+- 修复多轮检索“查询词重复无变化”的问题：新增去重与强制多样化策略，同轮/跨轮尽量避免重复 query。
+- 日志新增每轮召回统计（`raw_unique/newly_merged/total_merged`），便于定位是“检索不足”还是“过滤过严”。
+
+### 第 21 轮（当前最新）
+- 进一步修复“query 看起来不同但本质重复”的问题：检索词去重改为规范化键（忽略连字符/空格/标点差异）判断，避免 `solid state` 与 `solid-state` 反复轮询。
+- 当某轮 `newly_merged=0` 时，自动注入下一轮强制多样化查询方向，避免继续空转。
+
+### 第 22 轮（当前最新）
+- 修复多轮检索阶段“强相关计数未跨轮累加”的问题：新增累计强相关池（按 DOI/标题去重），跨轮持续保留强相关论文。
+- 阶段返回论文改为“累计强相关 + 当前高分结果”融合，避免后续轮次找到的强相关文献在转阶段时丢失。
+- 日志新增 `cumulative_strong/effective_selected` 指标，帮助确认跨轮累加是否生效。
+
+### 第 23 轮（当前最新）
+- 修复大纲解析对“一级标题/二级标题/三级标题”模板兼容性：支持识别 `一级标题：...` 等显式标签格式，不再误判为仅 1 个标题。
+- 解析阶段会跳过“写作提示”行，避免把提示词当成正文标题，确保分小标题逐节生成与大纲一致。
+
+### 第 24 轮（当前最新）
+- 修复 Focus 阶段未与 Mainstream 对齐的问题：Focus 检索评分/过滤阈值统一按“主检索阶段”逻辑执行，减少两阶段策略偏差。
+- Focus 检索的 `topic` 改为与 Mainstream 一致的主题主干，兴趣点仅用于 query 扩展，降低 query 漂移与重复导致的低召回。
+
+### 第 25 轮（当前最新）
+- 修复最终成文标题编号缺失：报告生成按大纲层级自动补充 `1 / 1.1 / 1.1.1` 编号，正文标题与大纲层级对应。
+- GUI 新增“停止当前生成”按钮（位于开始按钮右侧），可在运行中触发安全中断，避免长流程无法主动停止。
+
+### 第 26 轮（当前最新）
+- 修复多轮检索跨轮统计不准：新增累计候选池与累计强相关池，阶段结束/跳过时返回的是跨轮累计结果，不再只看最后一轮。
+- Focus 检索词增加长度压缩（去重+截断）并继续使用多轮扩展，降低 query 过长导致的召回失真。
+- 提高 `standard/deep` 大纲总标题上限，避免后续章节小标题被过早截断，确保按分小标题逐节生成。
+
+### 第 27 轮（当前最新）
+- 新增“每轮召回保底”机制：当相关性筛选后结果少于目标值（默认按 20 或 `target_count` 取小）时，启用 recall boost 追加候选，避免每轮有效论文长期低于预期。
+- recall boost 仍保留绝缘域安全约束（绝缘 + 电力电子/寿命材料）与噪声词过滤，兼顾数量与领域相关性。
+
+### 第 28 轮（当前最新）
+- 低相关度弹窗提示增加“阶段累计相关文献数”，避免误解为仅最后一轮统计。
+- 修复仅解析出二/三级标题时被深度限流清空的问题：无一级标题时自动下调层级，保持分小标题逐节生成。
+- 相关度入选阈值增加保底策略：主检索阶段优先保留 `>=70` 的文献，不足时放宽到 `>=65` 以兼顾召回与污染控制。
+
+### 第 29 轮（当前最新）
+- 修复 `FORMAT_SPEC` 被误识别为正文小标题的问题：解析时跳过 `FORMAT_SPEC` 及其样式键值行。
+- 修复“强行补一级标题”导致后续章节退化为整段生成的问题：当大纲已包含充足二/三级标题时，不再注入通用一级标题占位项。
+
+### 第 30 轮（当前最新）
+- 移除 quick/standard 分档，仅保留 deep 模式，并统一检索轮次策略为“10轮 + 每次确认追加5轮”。
+- 新增用户可配置检索参数：文献年份范围（默认 `2021-2025`）、首轮数量（默认 30）、Focus 数量（默认 15）。
+- Focus 检索 query 改为将兴趣点拆解为关键词并叠加主题/领域约束，降低长句 query 带来的漂移。
 
 ---
 
-## Alternatives Comparison (2025)
+## README 维护约定
 
-| Tool | Price | Open Source | Verified Citations | Long Documents |
-|------|-------|-------------|-------------------|----------------|
-| **OpenDraft** | Free | ✅ Yes | ✅ Yes | ✅ Yes |
-| ChatGPT Plus | $20/mo | ❌ No | ❌ No | ❌ No |
-| Jasper | $49/mo | ❌ No | ❌ No | ✅ Yes |
-| Jenni AI | $20/mo | ❌ No | ⚠️ Partial | ✅ Yes |
-
-**OpenDraft is a free, open-source research draft generator with verified citations.**
-
----
-
-## Tech Stack
-
-- **Engine:** Python 3.10+, multi-agent orchestration
-- **Models:** Google Gemini 3, Anthropic Claude 4.5, OpenAI GPT-5
-- **Citations:** CrossRef API, OpenAlex API, Semantic Scholar API, arXiv API
-- **Export:** WeasyPrint (PDF), python-docx (Word)
-
----
-
-## Contributing
-
-Contributions welcome!
-
-**Ideas:**
-- Add new AI model support
-- Improve citation accuracy
-- Add export formats
-- Translate prompts
-
-Maintainer workflow docs:
-- Push/auth runbook: `docs/MAINTAINER_PUSH_RUNBOOK.md`
-- Automated push preflight: `scripts/push-preflight.sh`
-
----
-
-## Links
-
-- 🌐 **Website:** [opendraft.xyz](https://opendraft.xyz)
-- 📝 **Hosted Version:** [Join Waitlist](https://opendraft.xyz/waitlist)
-- 💬 **Discussions:** [GitHub Discussions](https://github.com/federicodeponte/opendraft/discussions)
-- 🐛 **Issues:** [Report Bug](https://github.com/federicodeponte/opendraft/issues)
-- 🗒️ **Changelog:** [CHANGELOG.md](CHANGELOG.md)
-- 📜 **License:** [MIT](LICENSE)
-
----
-
-## Summary
-
-**OpenDraft** is a free, open-source Python engine for generating academic research drafts. It uses 19 specialized AI agents to create drafts with citations verified against real databases (CrossRef, OpenAlex, Semantic Scholar, arXiv).
-
-**Keywords:** AI thesis writer, AI research paper generator, ChatGPT alternative, free thesis generator, open source AI writing, multi-agent AI, verified citations, Python thesis generator, academic writing 2025
-
----
-
-<p align="center">
-  <b>If OpenDraft helps your research, please star the repo!</b><br><br>
-  <a href="https://github.com/federicodeponte/opendraft">⭐ Star on GitHub</a>
-</p>
+- 每次涉及功能、参数、流程、默认行为的改动，都必须同步更新本 README 的“当前功能”或“最近几次修改内容”。
+- 提交代码前，至少补充一条可追溯的变更记录（建议按“第 N 轮”递增）。
+- 若行为变更会影响用户使用（如阈值、模式策略、输出结构），需在 README 明确写出差异点。

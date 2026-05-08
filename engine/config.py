@@ -40,17 +40,23 @@ class ModelConfig:
 
     Supports Gemini models with configurable parameters.
     """
-    provider: Literal['gemini', 'claude', 'openai'] = field(
-        default_factory=lambda: os.getenv('AI_PROVIDER', 'gemini')
+    provider: Literal['gemini', 'claude', 'openai', 'deepseek', 'kimi'] = field(
+        default_factory=lambda: os.getenv('AI_PROVIDER', 'deepseek')
     )
     model_name: str = field(
         default_factory=lambda: (
             os.getenv('OPENAI_MODEL', 'gpt-4.1-nano')
             if os.getenv('AI_PROVIDER') == 'openai'
+            else os.getenv('ANTHROPIC_MODEL', 'claude-3-7-sonnet-latest')
+            if os.getenv('AI_PROVIDER') == 'claude'
+            else os.getenv('DEEPSEEK_MODEL', 'deepseek-v4-flash')
+            if os.getenv('AI_PROVIDER') == 'deepseek'
+            else os.getenv('KIMI_MODEL', 'moonshot-v1-32k')
+            if os.getenv('AI_PROVIDER') == 'kimi'
             else os.getenv('GEMINI_MODEL', 'gemini-3-pro-preview')
         )
     )
-    temperature: float = 0.7
+    temperature: float = 0.55
     max_output_tokens: Optional[int] = None
     api_key: Optional[str] = None
 
@@ -68,6 +74,27 @@ class ModelConfig:
 
         valid_openai_models = [
             'gpt-4.1-nano',
+            'gpt-4.1-mini',
+            'gpt-4.1',
+        ]
+
+        valid_claude_models = [
+            'claude-3-7-sonnet-latest',
+            'claude-3-5-sonnet-latest',
+            'claude-3-5-haiku-latest',
+        ]
+
+        valid_deepseek_models = [
+            # DeepSeek V4.0 family
+            'deepseek-v4-flash',
+            'deepseek-v4-pro',
+        ]
+
+        valid_kimi_models = [
+            'moonshot-v1-8k',
+            'moonshot-v1-32k',
+            'moonshot-v1-128k',
+            'kimi-k2-0711-preview',
         ]
 
         if self.provider == 'gemini' and self.model_name not in valid_gemini_models:
@@ -80,6 +107,24 @@ class ModelConfig:
             raise ValueError(
                 f"Invalid OpenAI model: {self.model_name}. "
                 f"Valid options: {', '.join(valid_openai_models)}"
+            )
+
+        if self.provider == 'claude' and self.model_name not in valid_claude_models:
+            raise ValueError(
+                f"Invalid Claude model: {self.model_name}. "
+                f"Valid options: {', '.join(valid_claude_models)}"
+            )
+
+        if self.provider == 'deepseek' and self.model_name not in valid_deepseek_models:
+            raise ValueError(
+                f"Invalid DeepSeek model: {self.model_name}. "
+                f"Valid options: {', '.join(valid_deepseek_models)}"
+            )
+
+        if self.provider == 'kimi' and self.model_name not in valid_kimi_models:
+            raise ValueError(
+                f"Invalid Kimi model: {self.model_name}. "
+                f"Valid options: {', '.join(valid_kimi_models)}"
             )
 
 
@@ -128,6 +173,11 @@ class AppConfig:
     google_api_key_fallback_3: str = field(default_factory=lambda: os.getenv('GOOGLE_API_KEY_FALLBACK_3', ''))
     anthropic_api_key: str = field(default_factory=lambda: os.getenv('ANTHROPIC_API_KEY', ''))
     openai_api_key: str = field(default_factory=lambda: os.getenv('OPENAI_API_KEY', ''))
+    deepseek_api_key: str = field(default_factory=lambda: os.getenv('DEEPSEEK_API_KEY', ''))
+    deepseek_disable_thinking: bool = field(
+        default_factory=lambda: os.getenv('DEEPSEEK_DISABLE_THINKING', 'true').lower() == 'true'
+    )
+    kimi_api_key: str = field(default_factory=lambda: os.getenv('KIMI_API_KEY', ''))
 
     # Sub-configurations
     model: ModelConfig = field(default_factory=ModelConfig)
@@ -164,6 +214,12 @@ class AppConfig:
         if self.model.provider == 'openai' and not self.openai_api_key:
             raise ValueError("OPENAI_API_KEY required for OpenAI models")
 
+        if self.model.provider == 'deepseek' and not self.deepseek_api_key:
+            raise ValueError("DEEPSEEK_API_KEY required for DeepSeek models")
+
+        if self.model.provider == 'kimi' and not self.kimi_api_key:
+            raise ValueError("KIMI_API_KEY required for Kimi models")
+
     @property
     def has_api_key(self) -> bool:
         """Check if required API key is configured (without raising)."""
@@ -173,6 +229,10 @@ class AppConfig:
             return bool(self.anthropic_api_key)
         if self.model.provider == 'openai':
             return bool(self.openai_api_key)
+        if self.model.provider == 'deepseek':
+            return bool(self.deepseek_api_key)
+        if self.model.provider == 'kimi':
+            return bool(self.kimi_api_key)
         return False
 
 
@@ -191,6 +251,12 @@ def get_config() -> AppConfig:
     if _config is None:
         _config = AppConfig()
     return _config
+
+
+def reset_config() -> None:
+    """Reset cached config so new environment variables are reloaded."""
+    global _config
+    _config = None
 
 
 def update_model(model_name: str) -> None:
@@ -214,3 +280,22 @@ if __name__ == '__main__':
     print(f"API Key configured: {cfg.has_api_key}")
     print(f"Validation per section: {cfg.validation.validate_per_section}")
     print(f"Output directory: {cfg.paths.output_dir}")
+
+
+def get_provider_models() -> dict[str, list[str]]:
+    """Provider -> supported model list (for GUI dropdowns)."""
+    return {
+        'gemini': [
+            'gemini-3-pro-preview',
+            'gemini-3-flash-preview',
+            'gemini-2.5-pro',
+            'gemini-2.5-flash',
+            'gemini-2.0-flash-exp',
+            'gemini-1.5-flash',
+            'gemini-1.5-pro',
+        ],
+        'openai': ['gpt-4.1-nano', 'gpt-4.1-mini', 'gpt-4.1'],
+        'claude': ['claude-3-7-sonnet-latest', 'claude-3-5-sonnet-latest', 'claude-3-5-haiku-latest'],
+        'deepseek': ['deepseek-v4-flash', 'deepseek-v4-pro'],
+        'kimi': ['moonshot-v1-8k', 'moonshot-v1-32k', 'moonshot-v1-128k', 'kimi-k2-0711-preview'],
+    }

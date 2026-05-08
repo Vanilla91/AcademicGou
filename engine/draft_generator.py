@@ -34,14 +34,17 @@ import logging
 import traceback
 import psutil
 import os
-from typing import Tuple, Optional, List, Dict
+from typing import Tuple, Optional, List, Dict, Callable, Any
 from datetime import datetime
 
 # Suppress WeasyPrint stderr warnings
 os.environ['WEASYPRINT_QUIET'] = '1'
 
-# Add project root to path
-sys.path.insert(0, str(Path(__file__).parent.parent))
+# Add engine dir to path so absolute imports like `from config import ...` work
+# when this module is imported from repository root (e.g., `python launch_gui.py`).
+engine_dir = Path(__file__).parent
+if str(engine_dir) not in sys.path:
+    sys.path.insert(0, str(engine_dir))
 
 from config import get_config
 from utils.structured_logger import StructuredLogger
@@ -504,6 +507,8 @@ def generate_draft(
     student_id: Optional[str] = None,
     citation_style: str = "apa",
     resume_from: Optional[Path] = None,
+    outline_review_callback: Optional[Callable[[str], str]] = None,
+    phase_callback: Optional[Callable[[int, int, str, str], Any]] = None,
 ) -> Tuple[Path, Path]:
     """
     Generate a complete academic draft using specialized AI agents.
@@ -529,6 +534,10 @@ def generate_draft(
         student_id: Student matriculation number
         citation_style: Citation format - 'apa' or 'ieee' (default: 'apa')
         resume_from: Path to checkpoint.json to resume from (skips completed phases)
+        outline_review_callback: Optional callback to review/edit outline before citations phase.
+            Receives current formatted outline text and must return final outline text.
+        phase_callback: Optional callback invoked on stage transitions:
+            (stage_index, total_stages, stage_name, stage_detail)
 
     Returns:
         Tuple[Path, Path]: (pdf_path, docx_path) - Paths to generated draft files
@@ -583,7 +592,7 @@ def generate_draft(
             print("=" * 70)
 
         # Setup model
-        logger.info("[SETUP] Initializing Gemini model...")
+        logger.info("[SETUP] Initializing AI model...")
         if tracker:
             tracker.log_activity("🤖 Loading AI model...", event_type="info", phase="research")
 
@@ -604,6 +613,29 @@ def generate_draft(
 
         if verbose and not cli_quiet_mode:
             print(f"📁 Output folder: {output_dir}")
+
+        # 固化：在进入研究阶段前，统一将主题转换为英文
+        def _translate_topic_to_english(raw_topic: str, llm_model: Any) -> str:
+            prompt = (
+                "Translate the following research topic into concise academic English.\n"
+                "Return ONLY the translated topic text, with no explanation.\n\n"
+                f"Topic: {raw_topic}"
+            )
+            try:
+                response = llm_model.generate_content(prompt)
+                translated = (getattr(response, "text", "") or "").strip()
+                if translated:
+                    return translated
+            except Exception as e:
+                logger.warning(f"[SETUP] Topic translation failed, using original topic: {e}")
+            return raw_topic
+
+        translated_topic = _translate_topic_to_english(topic, model)
+        if translated_topic != topic:
+            logger.info(f"[SETUP] Topic translated to English: {translated_topic}")
+            if verbose and not cli_quiet_mode:
+                print(f"🌐 English Topic: {translated_topic}")
+        topic = translated_topic
 
         # Prepare word targets and language
         word_targets = get_word_count_targets(academic_level)
@@ -684,6 +716,8 @@ def generate_draft(
 
         # RESEARCH PHASE (with pipeline-level retry)
         if not completed_phase or get_next_phase(completed_phase) == "research":
+            if phase_callback:
+                phase_callback(1, 4, "研究阶段", "阶段 1/4：研究（Research）")
             if completed_phase:
                 logger.info("Starting fresh (no phases completed yet)")
             run_phase_with_retry(run_research_phase, ctx, "research")
@@ -693,13 +727,24 @@ def generate_draft(
 
         # STRUCTURE PHASE (with pipeline-level retry)
         if get_next_phase(completed_phase) == "structure" or completed_phase == "research":
+            if phase_callback:
+                phase_callback(2, 4, "结构阶段", "阶段 2/4：结构与大纲（Structure）")
             run_phase_with_retry(run_structure_phase, ctx, "structure")
+            if outline_review_callback:
+                reviewed_outline = outline_review_callback(ctx.formatter_output)
+                if reviewed_outline and reviewed_outline.strip():
+                    ctx.formatter_output = reviewed_outline.strip()
+                    outline_path = ctx.folders['drafts'] / "00_formatted_outline.md"
+                    outline_path.write_text(ctx.formatter_output, encoding='utf-8')
+                    logger.info("[STRUCTURE] Outline updated by review callback")
             validate_structure_phase(ctx)
             save_checkpoint(ctx, "structure", output_dir)
             completed_phase = "structure"
 
         # CITATIONS PHASE (with pipeline-level retry)
         if get_next_phase(completed_phase) == "citations" or completed_phase == "structure":
+            if phase_callback:
+                phase_callback(3, 4, "引文阶段", "阶段 3/4：引文管理（Citations）")
             run_phase_with_retry(run_citation_management, ctx, "citations")
             validate_citation_phase(ctx)
             save_checkpoint(ctx, "citations", output_dir)
@@ -713,6 +758,8 @@ def generate_draft(
 
         # COMPOSE PHASE (with pipeline-level retry)
         if get_next_phase(completed_phase) == "compose" or completed_phase == "citations":
+            if phase_callback:
+                phase_callback(4, 4, "写作与导出阶段", "阶段 4/4：写作、质检与导出（Compose/QA/Export）")
             run_phase_with_retry(run_compose_phase, ctx, "compose")
             validate_compose_phase(ctx)
             save_checkpoint(ctx, "compose", output_dir)

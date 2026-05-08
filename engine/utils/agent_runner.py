@@ -43,7 +43,9 @@ def safe_print(*args, **kwargs):
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from google import genai
-from config import get_config
+from openai import OpenAI
+import anthropic
+from engine.config import get_config
 from concurrency.concurrency_config import get_concurrency_config
 from utils.output_validators import ValidationResult
 from utils.api_citations.orchestrator import CitationResearcher
@@ -56,34 +58,177 @@ from utils.token_tracker import CallStatus
 logger = logging.getLogger(__name__)
 
 
-def setup_model(model_override: Optional[str] = None) -> Any:
+class _SimplePart:
+    def __init__(self, text: str):
+        self.text = text
+
+
+class _SimpleContent:
+    def __init__(self, text: str):
+        self.parts = [_SimplePart(text)]
+
+
+class _SimpleCandidate:
+    def __init__(self, text: str):
+        self.content = _SimpleContent(text)
+        self.finish_reason = 1
+
+
+class _SimpleResponse:
+    def __init__(self, text: str):
+        self.text = text
+        self.candidates = [_SimpleCandidate(text)]
+
+
+class OpenAICompatibleWrapper:
+    """Adapter for OpenAI-compatible chat completion APIs."""
+
+    def __init__(
+        self,
+        client: OpenAI,
+        model_name: str,
+        temperature: float = 0.7,
+        base_url: Optional[str] = None,
+        disable_thinking: bool = False,
+    ):
+        self.client = client
+        self.model_name = model_name
+        self.temperature = temperature
+        self.base_url = base_url
+        self.disable_thinking = disable_thinking
+
+    def _is_reasoning_model(self) -> bool:
+        name = self.model_name.lower()
+        return any(k in name for k in ["reasoner", "thinking", "k2"])
+
+    def _pick_temperature(self, generation_config: Any = None) -> Optional[float]:
+        temp = self.temperature
+        if isinstance(generation_config, dict) and "temperature" in generation_config:
+            temp = float(generation_config["temperature"])
+        elif hasattr(generation_config, "temperature"):
+            temp = float(getattr(generation_config, "temperature"))
+        if self._is_reasoning_model():
+            return None
+        return temp
+
+    def generate_content(self, prompt: str, generation_config: Any = None, safety_settings: Any = None) -> Any:
+        _ = safety_settings
+        kwargs = {
+            "model": self.model_name,
+            "messages": [{"role": "user", "content": str(prompt)}],
+        }
+        if self.disable_thinking:
+            # DeepSeek expects a typed thinking config object.
+            kwargs["extra_body"] = {"thinking": {"type": "disabled"}}
+        picked_temp = self._pick_temperature(generation_config)
+        if picked_temp is not None:
+            kwargs["temperature"] = picked_temp
+
+        try:
+            response = self.client.chat.completions.create(**kwargs)
+        except Exception as e:
+            if "temperature" in kwargs:
+                kwargs.pop("temperature", None)
+                response = self.client.chat.completions.create(**kwargs)
+            elif "extra_body" in kwargs:
+                kwargs.pop("extra_body", None)
+                response = self.client.chat.completions.create(**kwargs)
+            else:
+                raise e
+
+        msg = response.choices[0].message
+        content = (getattr(msg, "content", None) or "")
+        # Never surface reasoning/thinking traces to downstream workflow text.
+        # Some providers include hidden-chain fields (e.g. reasoning_content);
+        # we keep only final user-visible content.
+        return _SimpleResponse(str(content).strip())
+
+
+class AnthropicWrapper:
+    """Adapter for Anthropic Messages API."""
+
+    def __init__(self, client: anthropic.Anthropic, model_name: str, temperature: float = 0.7):
+        self.client = client
+        self.model_name = model_name
+        self.temperature = temperature
+
+    def generate_content(self, prompt: str, generation_config: Any = None, safety_settings: Any = None) -> Any:
+        _ = (generation_config, safety_settings)
+        response = self.client.messages.create(
+            model=self.model_name,
+            max_tokens=4096,
+            temperature=self.temperature,
+            messages=[{"role": "user", "content": str(prompt)}],
+        )
+        chunks = []
+        for block in response.content:
+            if getattr(block, "type", "") == "text":
+                chunks.append(block.text)
+        return _SimpleResponse("\n".join(chunks).strip())
+
+
+def setup_model(model_override: Optional[str] = None, temperature_override: Optional[float] = None) -> Any:
     """
-    Initialize and return configured Gemini model wrapper.
+    Initialize and return configured model wrapper (Gemini/OpenAI/Claude/DeepSeek).
 
     Args:
         model_override: Optional model name to override config default
 
     Returns:
-        GeminiModelWrapper: Configured model wrapper with generate_content() method
+        Model wrapper with generate_content() method
 
     Raises:
         ValueError: If API key is missing or model name is invalid
     """
     config = get_config()
 
-    if not config.google_api_key:
-        raise ValueError(
-            "GOOGLE_API_KEY not found. Set it in .env file or environment variables."
+    model_name = model_override or config.model.model_name
+    provider = config.model.provider
+    temperature = config.model.temperature if temperature_override is None else temperature_override
+
+    if provider == "gemini":
+        if not config.google_api_key:
+            raise ValueError("GOOGLE_API_KEY not found. Set it in .env file or environment variables.")
+        client = genai.Client(api_key=config.google_api_key)
+        return GeminiModelWrapper(client=client, model_name=model_name, temperature=temperature)
+
+    if provider == "openai":
+        if not config.openai_api_key:
+            raise ValueError("OPENAI_API_KEY not found.")
+        client = OpenAI(api_key=config.openai_api_key)
+        return OpenAICompatibleWrapper(client=client, model_name=model_name, temperature=temperature)
+
+    if provider == "claude":
+        if not config.anthropic_api_key:
+            raise ValueError("ANTHROPIC_API_KEY not found.")
+        client = anthropic.Anthropic(api_key=config.anthropic_api_key)
+        return AnthropicWrapper(client=client, model_name=model_name, temperature=temperature)
+
+    if provider == "deepseek":
+        if not config.deepseek_api_key:
+            raise ValueError("DEEPSEEK_API_KEY not found.")
+        client = OpenAI(api_key=config.deepseek_api_key, base_url="https://api.deepseek.com")
+        return OpenAICompatibleWrapper(
+            client=client,
+            model_name=model_name,
+            temperature=temperature,
+            base_url="https://api.deepseek.com",
+            disable_thinking=config.deepseek_disable_thinking,
         )
 
-    client = genai.Client(api_key=config.google_api_key)
-    model_name = model_override or config.model.model_name
 
-    return GeminiModelWrapper(
-        client=client,
-        model_name=model_name,
-        temperature=config.model.temperature,
-    )
+    if provider == "kimi":
+        if not config.kimi_api_key:
+            raise ValueError("KIMI_API_KEY not found.")
+        client = OpenAI(api_key=config.kimi_api_key, base_url="https://api.moonshot.cn/v1")
+        return OpenAICompatibleWrapper(
+            client=client,
+            model_name=model_name,
+            temperature=temperature,
+            base_url="https://api.moonshot.cn/v1",
+        )
+
+    raise ValueError(f"Unsupported provider: {provider}")
 
 
 def load_prompt(prompt_path: str) -> str:

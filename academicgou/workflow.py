@@ -18,6 +18,12 @@ from docx.oxml import OxmlElement
 from .models import WorkflowState, Paper
 from .search import hybrid_search_recent
 from engine.utils.agent_runner import setup_model
+from .data_detector import detect_comparisons, ComparisonType
+from .chart_utils import (
+    process_section_detections,
+    insert_research_framework_section,
+    insert_comparison_table,
+)
 
 
 PhaseCallback = Optional[Callable[[int, int, str], None]]
@@ -37,11 +43,17 @@ class AcademicGOUWorkflow:
         output_dir: Path | None = None,
         model_temperature: float = 0.55,
         phase_temperatures: Optional[Dict[str, float]] = None,
+        enable_concurrency: bool = True,
+        search_concurrency: int = 5,
+        generation_concurrency: int = 5,
     ):
         self.language = language
         self.output_dir = output_dir or Path("tests/outputs/academicgou")
         self.output_dir.mkdir(parents=True, exist_ok=True)
         self.model = setup_model(temperature_override=model_temperature)
+        self.enable_concurrency = enable_concurrency
+        self.search_concurrency = max(1, int(search_concurrency))
+        self.generation_concurrency = max(1, int(generation_concurrency))
         self.phase_temperatures = {
             "translate": 0.1,
             "search_query": 0.2,
@@ -286,6 +298,13 @@ class AcademicGOUWorkflow:
         state.format_spec = self._extract_format_spec(state.report_outline)
         self._emit(f"[AcademicGOU] Format spec parsed:\n{state.format_spec}", log_callback)
 
+        # 3.5) 研究框架生成
+        state.research_framework = self._generate_research_framework(
+            state.user_topic, state.abstract_draft, state.report_outline,
+            log_callback=log_callback,
+        )
+        self._emit("[AcademicGOU] Research framework generated", log_callback)
+
         # 4) 草稿生成 + 最终确认 + DOCX导出
         self._call_phase(phase_callback, 4, total, "研究报告生成与导出")
         verified_refs = self._build_verified_references(state.mainstream_papers, state.focus_papers)
@@ -319,7 +338,9 @@ class AcademicGOUWorkflow:
             section_jobs.append((section_idx, heading, level, numbered_heading, section_refs))
 
         generated_sections: Dict[int, tuple[str, int, str, int]] = {}
-        with ThreadPoolExecutor(max_workers=5) as pool:
+        gen_workers = self.generation_concurrency if self.enable_concurrency else 1
+        self._emit(f"[AcademicGOU] Section generation concurrency: {gen_workers}X", log_callback)
+        with ThreadPoolExecutor(max_workers=gen_workers) as pool:
             futures = {}
             for section_idx, heading, level, numbered_heading, section_refs in section_jobs:
                 futures[pool.submit(
@@ -372,9 +393,23 @@ class AcademicGOUWorkflow:
         doc.add_heading("关键字", level=1)
         doc.add_paragraph(keywords)
         doc.add_heading("研究报告", level=1)
+        chart_dir = self.output_dir / "charts"
+        chart_dir.mkdir(parents=True, exist_ok=True)
+        total_charts_inserted = 0
         for heading, level, section_text in section_blocks:
             doc.add_heading(heading, level=min(max(level, 1), 3))
-            self._add_text_with_superscript_citations(doc, self._clean_markdown_artifacts(section_text))
+            cleaned_text = self._clean_markdown_artifacts(section_text)
+            self._add_text_with_superscript_citations(doc, cleaned_text)
+            # Detect data comparisons and insert charts/tables after each section
+            inserted = self._detect_and_insert_charts_for_section(
+                doc, cleaned_text, heading, chart_dir,
+            )
+            total_charts_inserted += inserted
+        self._emit(f"[AcademicGOU] Auto-inserted {total_charts_inserted} charts/tables across all sections", log_callback)
+
+        # Insert research framework
+        if state.research_framework:
+            insert_research_framework_section(doc, state.research_framework)
 
         doc.add_heading("参考文献", level=1)
         for line in reference_lines:
@@ -541,6 +576,113 @@ class AcademicGOUWorkflow:
         for i, step in enumerate(flow_steps, 1):
             suffix = "  ↓" if i < len(flow_steps) else ""
             doc.add_paragraph(f"[{i}] {step}{suffix}")
+
+    def _generate_research_framework(
+        self, topic: str, abstract: str, outline: str,
+        log_callback: LogCallback = None,
+    ) -> dict:
+        """Generate a structured research framework via LLM.
+
+        Returns a dict with keys: title, objectives, methodology,
+        framework_diagram, expected_outcomes, milestones.
+        """
+        prompt = (
+            f"你是一个学术研究方法论专家。请根据以下信息，为该研究项目生成一个完整的「项目研究框架」。\n"
+            f"输出语言: {self.language}。\n\n"
+            f"研究课题: {topic}\n\n"
+            f"摘要:\n{abstract}\n\n"
+            f"大纲:\n{outline}\n\n"
+            f"请严格按照以下格式输出（每个部分用 ### 标题 标记）：\n\n"
+            f"### 研究目标\n"
+            f"列出 3-5 个具体的研究目标，每个目标以 \"- \" 开头，一句话描述。\n\n"
+            f"### 课题分解矩阵\n"
+            f"必须体现项目整体结构，不要只串列流程。请设计 3-5 个大课题，每个大课题下包含 2-4 个小课题。\n"
+            f"每行使用表格行格式：课题编号｜大课题｜小课题｜核心任务｜关键方法｜预期产出。\n"
+            f"示例：课题1｜高频脉冲绝缘失效机理｜局部放电起始与演化｜揭示dv/dt诱发机制｜PD在线监测+多物理场仿真｜失效机理模型。\n\n"
+            f"### 研究方法与技术路线\n"
+            f"围绕上述大课题/小课题说明方法组合、实验平台、仿真模型、数据分析和验证闭环。\n"
+            f"分 3-5 段描述，必须说明各课题之间的依赖关系和成果如何汇聚。\n\n"
+            f"### 研究框架图\n"
+            f"用层级结构描述整体研究框架，格式为：总目标 → 大课题1/2/3 → 小课题 → 方法平台 → 验证与产出。\n"
+            f"允许使用箭头，但必须体现并行课题、支撑平台和最终集成，不要只写单链条流程。\n\n"
+            f"### 预期成果与创新点\n"
+            f"列出 3-5 个预期成果和创新点，每个以 \"- \" 开头，一句话描述。\n\n"
+            f"### 关键里程碑\n"
+            f"用表格行格式输出 4-6 个关键里程碑，每行格式：阶段名称｜时间节点｜主要任务\n"
+        )
+        raw = self._gen(prompt, phase="outline")
+        self._emit(f"[AcademicGOU] Research framework raw:\n{raw[:500]}...", log_callback)
+
+        framework = self._parse_framework(raw)
+        return framework
+
+    def _parse_framework(self, raw_text: str) -> dict:
+        """Parse the LLM-generated research framework into structured dict."""
+        sections: dict = {}
+        current_key: Optional[str] = None
+        current_lines: List[str] = []
+
+        key_map = {
+            "研究目标": "objectives",
+            "课题分解": "project_topics",
+            "课题分解矩阵": "project_topics",
+            "大课题": "project_topics",
+            "研究方法": "methodology",
+            "技术路线": "methodology",
+            "研究方法与技术路线": "methodology",
+            "研究框架图": "framework_diagram",
+            "框架图": "framework_diagram",
+            "预期成果": "expected_outcomes",
+            "创新点": "expected_outcomes",
+            "预期成果与创新点": "expected_outcomes",
+            "关键里程碑": "milestones",
+            "里程碑": "milestones",
+        }
+
+        for line in raw_text.split("\n"):
+            m = re.match(r"^#{1,4}\s*(.+?)(?:\s*[:：])?\s*$", line.strip())
+            if m:
+                if current_key and current_lines:
+                    sections[current_key] = "\n".join(current_lines).strip()
+                heading_text = m.group(1).strip()
+                matched = None
+                for cn, en in key_map.items():
+                    if cn in heading_text:
+                        matched = en
+                        break
+                current_key = matched or heading_text
+                current_lines = []
+                continue
+
+            if current_key:
+                current_lines.append(line)
+
+        if current_key and current_lines:
+            sections[current_key] = "\n".join(current_lines).strip()
+
+        return sections
+
+    def _detect_and_insert_charts_for_section(
+        self, doc: Document, section_text: str, section_title: str, chart_dir: Path,
+    ) -> int:
+        """Detect data comparisons in a section and insert charts/tables into DOCX.
+
+        Returns the number of charts/tables inserted.
+        """
+        if not section_text or len(section_text) < 100:
+            return 0
+
+        detections = detect_comparisons(section_text, section_title)
+        if not detections:
+            return 0
+
+        inserted = process_section_detections(doc, section_text, section_title, chart_dir, detections)
+        if inserted > 0:
+            self._emit(
+                f"[ChartDetect] Section '{section_title[:40]}': {len(detections)} detections → {inserted} inserted",
+                None,
+            )
+        return inserted
 
     def _emit(self, message: str, cb: LogCallback) -> None:
         if cb:
@@ -725,12 +867,32 @@ class AcademicGOUWorkflow:
         cleaned = heading.strip()
         cleaned = cleaned.replace("**", "").replace("__", "")
         cleaned = re.sub(r"^[\-•*]+\s*", "", cleaned)
+        cleaned = re.sub(r"^level\s*[123]\s*(?:标题|title|heading)?\s*[:：]\s*", "", cleaned, flags=re.IGNORECASE)
         cleaned = re.sub(r"^(title|heading|标题|小节)\s*[:：]\s*", "", cleaned, flags=re.IGNORECASE)
+        cleaned = self._strip_heading_prompt_tail(cleaned)
         cleaned = re.sub(r"[{}<>\[\]]", "", cleaned)
         cleaned = re.sub(r"\s+", " ", cleaned).strip()
         if cleaned.upper() == "FORMAT_SPEC":
             return ""
         return cleaned
+
+    def _strip_heading_prompt_tail(self, heading: str) -> str:
+        """Remove writing-prompt text that was accidentally merged into a heading."""
+        parts = re.split(r"[:：]", heading, maxsplit=1)
+        if len(parts) != 2:
+            return heading
+        title, tail = parts[0].strip(), parts[1].strip()
+        prompt_verbs = (
+            "介绍", "阐述", "分析", "讨论", "探讨", "说明", "描述", "对比", "总结",
+            "论证", "梳理", "评估", "提出", "明确", "深入", "系统", "重点",
+            "introduce", "describe", "analyze", "discuss", "compare", "explain",
+        )
+        tail_lower = tail.lower()
+        if any(tail.startswith(v) or tail_lower.startswith(v) for v in prompt_verbs):
+            return title
+        if len(tail) >= 28 and re.search(r"(如何|通过|利用|基于|模型|方法|机制|性能|影响|作用)", tail):
+            return title
+        return heading
 
     def _extract_headings_with_levels(self, outline_text: str) -> List[tuple[str, int]]:
         items: List[tuple[str, int]] = []
@@ -740,16 +902,32 @@ class AcademicGOUWorkflow:
                 continue
             line = line.replace("**", "").strip()
             line = re.sub(r"^\s*[*-]\s+", "", line)
-            if "写作提示" in line:
+            if "写作提示" in line or re.search(r"writing\s*prompt", line, flags=re.IGNORECASE):
                 continue
             if re.match(r"^(format_spec|\[format_spec\])$", line.strip().lower()):
                 continue
             if re.match(r"^(font_name|font_size_pt|font_color_hex|heading_color_hex|line_spacing|paragraph_spacing_pt)\s*[:：]", line.strip().lower()):
                 continue
 
+            md_level = 0
+            content = line
+            if line.startswith('#'):
+                md_level = min(max(len(line) - len(line.lstrip('#')), 1), 3)
+                content = line.lstrip('#').strip()
+
+            # Explicit labeled headings from prompt templates, including:
+            # "Level 1 标题: 1 ...", "一级标题：1 ...", etc.
+            m_labeled_en = re.match(r"^level\s*([123])\s*(?:标题|title|heading)?\s*[:：]\s*(.+)$", content, flags=re.IGNORECASE)
+            if m_labeled_en:
+                lvl = int(m_labeled_en.group(1))
+                content = m_labeled_en.group(2).strip()
+                content = re.sub(r"^\d+(?:\.\d+){0,3}[\.、:：)）]?\s*", "", content).strip()
+                items.append((self._sanitize_heading_text(content), lvl))
+                continue
+
             # Explicit labeled headings from prompt templates:
             # 一级标题：..., 二级标题：..., 三级标题：...
-            m_labeled = re.match(r"^(一级标题|二级标题|三级标题)\s*[:：]\s*(.+)$", line)
+            m_labeled = re.match(r"^(一级标题|二级标题|三级标题)\s*[:：]\s*(.+)$", content)
             if m_labeled:
                 lvl_map = {"一级标题": 1, "二级标题": 2, "三级标题": 3}
                 lvl = lvl_map.get(m_labeled.group(1), 1)
@@ -758,12 +936,6 @@ class AcademicGOUWorkflow:
                 content = re.sub(r"^\d+(?:\.\d+){0,3}[\.、)）]?\s*", "", content).strip()
                 items.append((self._sanitize_heading_text(content), lvl))
                 continue
-
-            md_level = 0
-            content = line
-            if line.startswith('#'):
-                md_level = min(max(len(line) - len(line.lstrip('#')), 1), 3)
-                content = line.lstrip('#').strip()
 
             # Numeric outline forms: 1 / 1. / 1.1 / 1.1. / 1.1.1
             m_num = re.match(r"^(\d+(?:\.\d+){0,3})[\.、)）]?\s*(.+)$", content)
@@ -1021,6 +1193,8 @@ class AcademicGOUWorkflow:
         多轮检索 + 注意力关键词扩展 + 融合评分。
         仅在完成多轮检索后，才会根据最终强相关文献数量决定是否终止。
         """
+        search_workers = self.search_concurrency if self.enable_concurrency else 1
+        self._emit(f"[AcademicGOU] {stage_name} search concurrency: {search_workers}X", log_callback)
         depth_key = (research_depth or "standard").strip().lower()
         max_rounds = 10
         min_rounds_before_gate = 3
@@ -1099,7 +1273,7 @@ class AcademicGOUWorkflow:
                 rows=max(target_count * 3, 60),
                 year_from=year_from,
                 year_to=year_to,
-                max_workers=5,
+                max_workers=search_workers,
             )
             if duplicate_hits:
                 self._emit(
@@ -1132,7 +1306,7 @@ class AcademicGOUWorkflow:
                         rows=max(target_count * 2, 40),
                         year_from=year_from,
                         year_to=year_to,
-                        max_workers=5,
+                        max_workers=search_workers,
                     )
                     candidates.extend(extra)
                     for p in extra:

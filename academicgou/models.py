@@ -38,4 +38,5 @@ class WorkflowState:
     page_limit: Optional[int] = None
     estimated_pages: int = 0
 
+    research_framework: Dict[str, str] = field(default_factory=dict)
     prompt_overrides: Dict[str, str] = field(default_factory=dict)

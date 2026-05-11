@@ -10,6 +10,7 @@ import queue
 import sys
 import logging
 import re
+import traceback
 from contextlib import redirect_stdout, redirect_stderr
 import json
 from typing import Optional
@@ -124,6 +125,9 @@ class AcademicGOUGUI:
         self.reference_file_var = tk.StringVar(value="")
         self.enable_page_limit_var = tk.BooleanVar(value=False)
         self.page_limit_var = tk.StringVar(value="")
+        self.enable_concurrency_var = tk.BooleanVar(value=True)
+        self.search_concurrency_var = tk.StringVar(value="5")
+        self.generation_concurrency_var = tk.StringVar(value="5")
         self.reference_text: str = ""
 
         self.status_var = tk.StringVar(value="就绪")
@@ -219,22 +223,30 @@ class AcademicGOUGUI:
         ttk.Label(top, text="页数上限(可空)", width=10).grid(row=11, column=0, sticky="w")
         ttk.Entry(top, textvariable=self.page_limit_var).grid(row=11, column=1, sticky="ew", padx=4)
 
-        ttk.Label(top, text="全局温度", width=10).grid(row=12, column=0, sticky="w")
-        ttk.Entry(top, textvariable=self.global_temp_var).grid(row=12, column=1, sticky="ew", padx=4)
-        ttk.Label(top, text="Translate/Search", width=12).grid(row=12, column=2, sticky="w")
-        ttk.Entry(top, textvariable=self.temp_translate_var, width=8).grid(row=12, column=3, sticky="w", padx=2)
+        ttk.Label(top, text="启用API并发", width=10).grid(row=12, column=0, sticky="w")
+        ttk.Checkbutton(top, variable=self.enable_concurrency_var).grid(row=12, column=1, sticky="w")
+        ttk.Label(top, text="检索并发数", width=10).grid(row=12, column=2, sticky="w")
+        ttk.Entry(top, textvariable=self.search_concurrency_var, width=6).grid(row=12, column=3, sticky="w", padx=4)
 
-        ttk.Label(top, text="Brief/Abstract", width=12).grid(row=13, column=0, sticky="w")
-        ttk.Entry(top, textvariable=self.temp_brief_var).grid(row=13, column=1, sticky="ew", padx=4)
-        ttk.Label(top, text="Outline", width=10).grid(row=13, column=2, sticky="w")
-        ttk.Entry(top, textvariable=self.temp_outline_var).grid(row=13, column=3, sticky="ew", padx=4)
+        ttk.Label(top, text="生成并发数", width=10).grid(row=13, column=0, sticky="w")
+        ttk.Entry(top, textvariable=self.generation_concurrency_var, width=6).grid(row=13, column=1, sticky="w", padx=4)
 
-        ttk.Label(top, text="Search/Report", width=12).grid(row=14, column=0, sticky="w")
-        ttk.Entry(top, textvariable=self.temp_search_var).grid(row=14, column=1, sticky="ew", padx=4)
-        ttk.Label(top, text="Report", width=10).grid(row=14, column=2, sticky="w")
-        ttk.Entry(top, textvariable=self.temp_report_var).grid(row=14, column=3, sticky="ew", padx=4)
+        ttk.Label(top, text="全局温度", width=10).grid(row=14, column=0, sticky="w")
+        ttk.Entry(top, textvariable=self.global_temp_var).grid(row=14, column=1, sticky="ew", padx=4)
+        ttk.Label(top, text="Translate/Search", width=12).grid(row=14, column=2, sticky="w")
+        ttk.Entry(top, textvariable=self.temp_translate_var, width=8).grid(row=14, column=3, sticky="w", padx=2)
+
+        ttk.Label(top, text="Brief/Abstract", width=12).grid(row=15, column=0, sticky="w")
+        ttk.Entry(top, textvariable=self.temp_brief_var).grid(row=15, column=1, sticky="ew", padx=4)
+        ttk.Label(top, text="Outline", width=10).grid(row=15, column=2, sticky="w")
+        ttk.Entry(top, textvariable=self.temp_outline_var).grid(row=15, column=3, sticky="ew", padx=4)
+
+        ttk.Label(top, text="Search/Report", width=12).grid(row=16, column=0, sticky="w")
+        ttk.Entry(top, textvariable=self.temp_search_var).grid(row=16, column=1, sticky="ew", padx=4)
+        ttk.Label(top, text="Report", width=10).grid(row=16, column=2, sticky="w")
+        ttk.Entry(top, textvariable=self.temp_report_var).grid(row=16, column=3, sticky="ew", padx=4)
         self.deepseek_toggle_btn = ttk.Button(top, command=self._toggle_deepseek_thinking)
-        self.deepseek_toggle_btn.grid(row=15, column=0, columnspan=2, sticky="w", padx=4, pady=(4, 0))
+        self.deepseek_toggle_btn.grid(row=17, column=0, columnspan=2, sticky="w", padx=4, pady=(4, 0))
         self._refresh_deepseek_toggle_button()
 
         for i in range(4):
@@ -449,6 +461,7 @@ class AcademicGOUGUI:
         if p == "deepseek":
             os.environ["DEEPSEEK_API_KEY"] = k
             os.environ["DEEPSEEK_MODEL"] = m
+            os.environ["DEEPSEEK_BASE_URL"] = os.environ.get("DEEPSEEK_BASE_URL", "https://api.deepseek.com").strip() or "https://api.deepseek.com"
             os.environ["DEEPSEEK_DISABLE_THINKING"] = "true" if self.deepseek_disable_thinking_var.get() else "false"
         elif p == "openai":
             os.environ["OPENAI_API_KEY"] = k
@@ -496,6 +509,9 @@ class AcademicGOUGUI:
             self.temp_abstract_var.set(str(data.get("temp_abstract", self.temp_abstract_var.get())))
             self.temp_outline_var.set(str(data.get("temp_outline", self.temp_outline_var.get())))
             self.temp_report_var.set(str(data.get("temp_report", self.temp_report_var.get())))
+            self.enable_concurrency_var.set(bool(data.get("enable_concurrency", self.enable_concurrency_var.get())))
+            self.search_concurrency_var.set(str(data.get("search_concurrency", self.search_concurrency_var.get())))
+            self.generation_concurrency_var.set(str(data.get("generation_concurrency", self.generation_concurrency_var.get())))
             self.deepseek_disable_thinking_var.set(
                 bool(data.get("deepseek_disable_thinking", self.deepseek_disable_thinking_var.get()))
             )
@@ -528,6 +544,9 @@ class AcademicGOUGUI:
             "output_dir": self.output_dir_var.get().strip(),
             "report_name": self.report_name_var.get().strip(),
             "reference_file": self.reference_file_var.get().strip(),
+            "enable_concurrency": bool(self.enable_concurrency_var.get()),
+            "search_concurrency": self.search_concurrency_var.get().strip(),
+            "generation_concurrency": self.generation_concurrency_var.get().strip(),
             "enable_page_limit": bool(self.enable_page_limit_var.get()),
             "page_limit": self.page_limit_var.get().strip(),
             "global_temp": self.global_temp_var.get().strip(),
@@ -615,11 +634,17 @@ class AcademicGOUGUI:
                     "report": float(self.temp_report_var.get().strip()),
                     "keyword": float(self.temp_search_var.get().strip()),
                 }
+                enable_concurrency = bool(self.enable_concurrency_var.get())
+                search_conc = int(self.search_concurrency_var.get().strip() or "5")
+                gen_conc = int(self.generation_concurrency_var.get().strip() or "5")
                 workflow = AcademicGOUWorkflow(
                     language=self.lang_var.get().strip(),
                     output_dir=Path(self.output_dir_var.get().strip()),
                     model_temperature=global_temp,
                     phase_temperatures=phase_temps,
+                    enable_concurrency=enable_concurrency,
+                    search_concurrency=search_conc,
+                    generation_concurrency=gen_conc,
                 )
                 overrides = {
                     "brief_prompt": self.prompt_brief.get().strip(),
@@ -678,8 +703,11 @@ class AcademicGOUGUI:
 
                 self.root.after(0, lambda: self._done(state.final_docx_path))
             except Exception as e:
+                tb = traceback.format_exc()
+                print(tb, file=sys.__stderr__)
+                self.log_queue.put(tb + "\n")
                 # 捕获到异常后，用默认参数绑定，避免闭包在回调执行时变量已被清理
-                self.root.after(0, lambda err=e: self._fail(err))
+                self.root.after(0, lambda err=e, trace=tb: self._fail(err, trace))
             finally:
                 root_logger.removeHandler(h)
                 self.root.after(0, self._reset_action_buttons)
@@ -704,11 +732,21 @@ class AcademicGOUGUI:
         self._append_log(f"已导出 DOCX: {path}")
         messagebox.showinfo("完成", f"AcademicGOU生成完成\n\nDOCX: {path}")
 
-    def _fail(self, e: Exception) -> None:
+    def _fail(self, e: Exception, tb: str = "") -> None:
         self.status_var.set("失败")
         self.stage_var.set("阶段：失败")
-        self._append_log(f"错误: {e}")
-        messagebox.showerror("错误", str(e))
+        exc_type = type(e).__name__
+        location = ""
+        if e.__traceback__:
+            last = traceback.extract_tb(e.__traceback__)[-1]
+            location = f"{last.filename}:{last.lineno}"
+        detail = f"{exc_type}: {e}"
+        if location:
+            detail = f"{detail}\nLocation: {location}"
+        if tb:
+            detail = f"{detail}\n\nTraceback:\n{tb.rstrip()}"
+        self._append_log(f"错误: {detail}")
+        messagebox.showerror("错误", detail)
 
 
 def main() -> None:

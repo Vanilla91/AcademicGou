@@ -58,6 +58,24 @@ from utils.token_tracker import CallStatus
 logger = logging.getLogger(__name__)
 
 
+def _repair_missing_ca_bundle_env() -> None:
+    """Point broken CA-bundle env vars at certifi before httpx builds SSL."""
+    for env_name in ("SSL_CERT_FILE", "REQUESTS_CA_BUNDLE"):
+        value = os.environ.get(env_name)
+        if not value or Path(value).exists():
+            continue
+        try:
+            import certifi
+
+            fallback = certifi.where()
+        except Exception:
+            logger.warning("%s points to missing file and certifi is unavailable: %s", env_name, value)
+            os.environ.pop(env_name, None)
+            continue
+        logger.warning("%s points to missing file; using certifi bundle: %s", env_name, fallback)
+        os.environ[env_name] = fallback
+
+
 class _SimplePart:
     def __init__(self, text: str):
         self.text = text
@@ -124,17 +142,17 @@ class OpenAICompatibleWrapper:
         if picked_temp is not None:
             kwargs["temperature"] = picked_temp
 
-        try:
-            response = self.client.chat.completions.create(**kwargs)
-        except Exception as e:
-            if "temperature" in kwargs:
-                kwargs.pop("temperature", None)
+        last_error: Optional[Exception] = None
+        for drop_key in (None, "temperature", "extra_body"):
+            if drop_key:
+                kwargs.pop(drop_key, None)
+            try:
                 response = self.client.chat.completions.create(**kwargs)
-            elif "extra_body" in kwargs:
-                kwargs.pop("extra_body", None)
-                response = self.client.chat.completions.create(**kwargs)
-            else:
-                raise e
+                break
+            except Exception as e:
+                last_error = e
+        else:
+            raise last_error or RuntimeError("OpenAI-compatible chat completion failed")
 
         msg = response.choices[0].message
         content = (getattr(msg, "content", None) or "")
@@ -186,6 +204,9 @@ def setup_model(model_override: Optional[str] = None, temperature_override: Opti
     provider = config.model.provider
     temperature = config.model.temperature if temperature_override is None else temperature_override
 
+    if provider in {"openai", "deepseek", "kimi"}:
+        _repair_missing_ca_bundle_env()
+
     if provider == "gemini":
         if not config.google_api_key:
             raise ValueError("GOOGLE_API_KEY not found. Set it in .env file or environment variables.")
@@ -207,12 +228,13 @@ def setup_model(model_override: Optional[str] = None, temperature_override: Opti
     if provider == "deepseek":
         if not config.deepseek_api_key:
             raise ValueError("DEEPSEEK_API_KEY not found.")
-        client = OpenAI(api_key=config.deepseek_api_key, base_url="https://api.deepseek.com")
+        deepseek_base_url = config.deepseek_base_url.rstrip("/") or "https://api.deepseek.com"
+        client = OpenAI(api_key=config.deepseek_api_key, base_url=deepseek_base_url)
         return OpenAICompatibleWrapper(
             client=client,
             model_name=model_name,
             temperature=temperature,
-            base_url="https://api.deepseek.com",
+            base_url=deepseek_base_url,
             disable_thinking=config.deepseek_disable_thinking,
         )
 

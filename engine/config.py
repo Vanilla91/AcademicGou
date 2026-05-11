@@ -174,6 +174,9 @@ class AppConfig:
     anthropic_api_key: str = field(default_factory=lambda: os.getenv('ANTHROPIC_API_KEY', ''))
     openai_api_key: str = field(default_factory=lambda: os.getenv('OPENAI_API_KEY', ''))
     deepseek_api_key: str = field(default_factory=lambda: os.getenv('DEEPSEEK_API_KEY', ''))
+    deepseek_base_url: str = field(
+        default_factory=lambda: os.getenv('DEEPSEEK_BASE_URL', 'https://api.deepseek.com')
+    )
     deepseek_disable_thinking: bool = field(
         default_factory=lambda: os.getenv('DEEPSEEK_DISABLE_THINKING', 'true').lower() == 'true'
     )

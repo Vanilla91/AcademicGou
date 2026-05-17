@@ -6,6 +6,7 @@ import math
 import logging
 import re
 import os
+import hashlib
 from datetime import datetime
 from collections import Counter
 from urllib.parse import urlparse
@@ -28,7 +29,7 @@ from .chart_utils import (
 from .figure_assets import FigureAsset, FigureRegistry
 from .figure_extractor import extract_figures_from_pdf
 from .figure_inserter import insert_paper_figure_into_docx
-from .figure_selector import select_figures_for_section
+from .figure_selector import figure_asset_is_relevant, select_figures_for_section
 from .paper_pdf_fetcher import download_open_pdf
 
 
@@ -52,14 +53,22 @@ class AcademicGOUWorkflow:
         enable_concurrency: bool = True,
         search_concurrency: int = 5,
         generation_concurrency: int = 5,
+        max_figure_pdfs: Optional[int] = None,
+        max_figures_per_pdf: Optional[int] = None,
+        max_inserted_paper_figures: Optional[int] = None,
+        minimal_test_mode: bool = False,
     ):
         self.language = language
         self.output_dir = output_dir or Path("tests/outputs/academicgou")
         self.output_dir.mkdir(parents=True, exist_ok=True)
-        self.model = setup_model(temperature_override=model_temperature)
+        self.minimal_test_mode = bool(minimal_test_mode)
+        self.model = None if self.minimal_test_mode else setup_model(temperature_override=model_temperature)
         self.enable_concurrency = enable_concurrency
         self.search_concurrency = max(1, int(search_concurrency))
         self.generation_concurrency = max(1, int(generation_concurrency))
+        self.max_figure_pdfs = max_figure_pdfs
+        self.max_figures_per_pdf = max_figures_per_pdf
+        self.max_inserted_paper_figures = max_inserted_paper_figures
         self.phase_temperatures = {
             "translate": 0.1,
             "search_query": 0.2,
@@ -71,10 +80,26 @@ class AcademicGOUWorkflow:
         }
         if phase_temperatures:
             self.phase_temperatures.update({k: float(v) for k, v in phase_temperatures.items()})
+        self._active_project_dir: Optional[Path] = None
 
     def _call_phase(self, cb: PhaseCallback, idx: int, total: int, name: str) -> None:
         if cb:
             cb(idx, total, name)
+
+    def _set_active_project_dir(self, topic: str, report_name: str = "") -> Path:
+        seed = (report_name or topic or "academicgou_project").strip()
+        safe = re.sub(r"[\\/:*?\"<>|\s]+", "_", seed)[:48].strip("_") or "academicgou_project"
+        digest = hashlib.md5(seed.encode("utf-8")).hexdigest()[:8]
+        project_dir = self.output_dir / "project_cache" / f"{safe}_{digest}"
+        project_dir.mkdir(parents=True, exist_ok=True)
+        self._active_project_dir = project_dir
+        return project_dir
+
+    def _project_artifact_dir(self) -> Path:
+        if self._active_project_dir is None:
+            self._set_active_project_dir("academicgou_project")
+        assert self._active_project_dir is not None
+        return self._active_project_dir
 
     def _gen(self, prompt: str, phase: str = "report") -> str:
         temp = self.phase_temperatures.get(phase, self.phase_temperatures.get("report", 0.6))
@@ -117,6 +142,161 @@ class AcademicGOUWorkflow:
             lines.append(f"{i}. {p.title} ({p.year}) | {author_str} | {p.venue} | DOI: {p.doi} | {p.url}")
         return "\n".join(lines)
 
+    def _run_minimal_test_mode(
+        self,
+        topic: str,
+        interest_focus: str,
+        research_depth: str,
+        phase_callback: PhaseCallback = None,
+        log_callback: LogCallback = None,
+        enable_page_limit: bool = False,
+        page_limit_override: Optional[int] = None,
+        report_name: str = "",
+    ) -> WorkflowState:
+        """Run a fast local smoke workflow that exercises export, charts, figures, and references."""
+        self._emit("[AcademicGOU/TestMode] Minimal test mode enabled: using local fixtures, no network search, no LLM calls.", log_callback)
+        project_dir = self._set_active_project_dir(topic, report_name)
+        state = WorkflowState(user_topic=topic, language=self.language, research_depth=research_depth)
+        page_limit = page_limit_override if page_limit_override and page_limit_override > 0 else self._default_page_limit("quick")
+        state.page_limit_enabled = bool(enable_page_limit)
+        state.page_limit = page_limit if enable_page_limit else None
+        state.translated_topic = "minimal academic workflow test"
+        state.interest_focus_user = interest_focus
+        state.translated_interest_focus = "minimal figure chart citation test"
+
+        self._call_phase(phase_callback, 1, 4, "最小化测试：检索夹具")
+        state.mainstream_papers = [
+            Paper(
+                title="A processable high thermal conductivity epoxy composites",
+                authors=["Test Author"],
+                year=2024,
+                venue="Fixture Journal",
+                doi="10.1000/minimal-figure",
+                url="https://example.test/minimal-figure",
+            )
+        ]
+        state.mainstream_brief = "最小化测试简报：覆盖文献、图像、表格、引用和 DOCX 导出链路。"
+
+        self._call_phase(phase_callback, 2, 4, "最小化测试：摘要夹具")
+        state.focus_papers = [
+            Paper(
+                title="Wireless data transmission for transformer calibration",
+                authors=["Fixture Author"],
+                year=2023,
+                venue="Fixture Conference",
+                doi="10.1000/minimal-chart",
+                url="https://example.test/minimal-chart",
+            )
+        ]
+        state.abstract_draft = (
+            "本文用于最小化测试 AcademicGOU 全流程，验证正文、引用、自动图表、论文图像插入、"
+            "研究框架和参考文献导出是否可用。"
+        )
+
+        self._call_phase(phase_callback, 3, 4, "最小化测试：框架夹具")
+        state.report_outline = (
+            "# 测试研究背景\n"
+            "## 测试图表与图像\n"
+            "[FORMAT_SPEC]\n"
+            "font_name: SimSun\nfont_size_pt: 12\nfont_color_hex: #000000\n"
+            "heading_color_hex: #1F3A5F\nline_spacing: 1.5\nparagraph_spacing_pt: 6"
+        )
+        state.format_spec = self._extract_format_spec(state.report_outline)
+        state.research_framework = {
+            "objectives": "验证最小化测试模式\n验证图表和论文图像插入",
+            "project_topics": "T1 | 测试课题 | 图表图像 | DOCX导出 | 本地夹具 | 可验证输出",
+            "methodology": "采用本地固定文本和本地图像夹具，避免长时间 API 调用。",
+            "framework_diagram": "输入 -> 生成 -> 导出",
+            "expected_outcomes": "快速生成可检查的测试文档",
+        }
+
+        self._call_phase(phase_callback, 4, 4, "最小化测试：DOCX导出")
+        verified_refs = self._build_verified_references(state.mainstream_papers, state.focus_papers)
+        figure_registry = FigureRegistry()
+        fixture_image = Path("examples/opendraft.png")
+        if fixture_image.exists():
+            for idx, ref in enumerate(verified_refs[:2], 1):
+                if self.max_inserted_paper_figures is not None and idx > max(0, self.max_inserted_paper_figures):
+                    break
+                figure_registry.add(
+                    FigureAsset(
+                        figure_id=f"minimal_fig_{idx}",
+                        source_ref_index=int(ref.get("ref_index") or idx),
+                        source_title=ref.get("title", "Minimal test figure"),
+                        source_doi=ref.get("doi", ""),
+                        source_url=ref.get("url", ""),
+                        page=1,
+                        caption="Fig. 1 Minimal local fixture image",
+                        image_path=str(fixture_image.resolve()),
+                    )
+                )
+        state.figure_assets = [asset.to_dict() for asset in figure_registry.assets]
+
+        sections = [
+            (
+                "测试研究背景",
+                1,
+                "最小化测试正文引用参考文献[1]，用于验证引用上标与参考文献输出。",
+            ),
+            (
+                "测试图表与图像",
+                2,
+                "前者的热膨胀系数为30，而后者仅为17。环氧体系的玻璃化转变温度通常为120，"
+                "另一体系的玻璃化转变温度通常为150。该段用于触发自动图表和数据表[1, 2]。",
+            ),
+        ]
+
+        doc = Document()
+        self._add_cover_page(doc, state.user_topic)
+        self._add_toc(doc)
+        doc.add_heading("摘要", level=1)
+        doc.add_paragraph(state.abstract_draft)
+        doc.add_heading("关键字", level=1)
+        doc.add_paragraph("最小化测试；图表；论文图像；DOCX导出")
+        doc.add_heading("研究报告", level=1)
+
+        chart_dir = project_dir / "charts"
+        chart_dir.mkdir(parents=True, exist_ok=True)
+        inserted_figure_ids: set[str] = set()
+        total_charts = 0
+        total_figures = 0
+        for heading, level, section_text in sections:
+            doc.add_heading(heading, level=level)
+            self._add_text_with_superscript_citations(doc, section_text)
+            total_charts += self._detect_and_insert_charts_for_section(doc, section_text, heading, chart_dir)
+            section_refs = self._select_references_for_heading(heading, verified_refs, top_k=10)
+            total_figures += self._insert_paper_figures_for_section(
+                doc,
+                heading,
+                section_text,
+                section_refs=section_refs,
+                figure_assets=figure_registry.assets,
+                inserted_figure_ids=inserted_figure_ids,
+            )
+
+        self._emit(f"[AcademicGOU/TestMode] Inserted {total_charts} charts/tables and {total_figures} paper figures.", log_callback)
+
+        if state.research_framework:
+            insert_research_framework_section(doc, state.research_framework)
+
+        reference_lines = [self._format_gb_reference(i, ref) for i, ref in enumerate(verified_refs, 1)]
+        state.reference_list_text = "\n".join(reference_lines)
+        doc.add_heading("参考文献", level=1)
+        for line in reference_lines:
+            doc.add_paragraph(line)
+        self._add_visualization_section(doc, verified_refs)
+        self._apply_docx_format(doc, state.format_spec)
+
+        state.report_draft = "\n\n".join(f"{heading}\n{text}" for heading, _, text in sections)
+        state.estimated_pages = self._estimate_pages(state.report_draft)
+        safe_name = re.sub(r"[\\/:*?\"<>|]+", "_", report_name.strip()) if report_name.strip() else "minimal_test"
+        filename = f"{safe_name}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.docx"
+        docx_path = self.output_dir / filename
+        doc.save(docx_path)
+        state.final_docx_path = docx_path
+        self._emit(f"[AcademicGOU/TestMode] DOCX exported: {docx_path}", log_callback)
+        return state
+
     def run(
         self,
         topic: str,
@@ -142,6 +322,19 @@ class AcademicGOUWorkflow:
         page_limit_override: Optional[int] = None,
         report_name: str = "",
     ) -> WorkflowState:
+        self._set_active_project_dir(topic, report_name)
+        if self.minimal_test_mode:
+            return self._run_minimal_test_mode(
+                topic=topic,
+                interest_focus=interest_focus,
+                research_depth=research_depth,
+                phase_callback=phase_callback,
+                log_callback=log_callback,
+                enable_page_limit=enable_page_limit,
+                page_limit_override=page_limit_override,
+                report_name=report_name,
+            )
+
         state = WorkflowState(user_topic=topic, language=self.language, research_depth=research_depth)
         page_limit = page_limit_override if page_limit_override and page_limit_override > 0 else self._default_page_limit(research_depth)
         state.page_limit_enabled = bool(enable_page_limit)
@@ -318,6 +511,11 @@ class AcademicGOUWorkflow:
             state.mainstream_papers,
             state.focus_papers,
             verified_refs,
+            topic_context=(
+                f"{state.user_topic} {state.translated_topic} "
+                f"{state.interest_focus_user} {state.translated_interest_focus} "
+                f"{state.abstract_draft}"
+            ),
             log_callback=log_callback,
         )
         state.figure_assets = [asset.to_dict() for asset in figure_registry.assets]
@@ -406,9 +604,11 @@ class AcademicGOUWorkflow:
         doc.add_heading("关键字", level=1)
         doc.add_paragraph(keywords)
         doc.add_heading("研究报告", level=1)
-        chart_dir = self.output_dir / "charts"
+        chart_dir = self._project_artifact_dir() / "charts"
         chart_dir.mkdir(parents=True, exist_ok=True)
         total_charts_inserted = 0
+        total_paper_figures_inserted = 0
+        inserted_figure_ids: set[str] = set()
         for heading, level, section_text in section_blocks:
             doc.add_heading(heading, level=min(max(level, 1), 3))
             cleaned_text = self._clean_markdown_artifacts(section_text)
@@ -419,14 +619,21 @@ class AcademicGOUWorkflow:
             )
             total_charts_inserted += inserted
             section_refs = self._select_references_for_heading(heading, verified_refs, top_k=10)
-            total_charts_inserted += self._insert_paper_figures_for_section(
+            paper_figures_inserted = self._insert_paper_figures_for_section(
                 doc,
                 heading,
                 cleaned_text,
                 section_refs=section_refs,
                 figure_assets=figure_registry.assets,
+                inserted_figure_ids=inserted_figure_ids,
             )
-        self._emit(f"[AcademicGOU] Auto-inserted {total_charts_inserted} charts/tables across all sections", log_callback)
+            total_paper_figures_inserted += paper_figures_inserted
+
+        self._emit(
+            f"[AcademicGOU] Auto-inserted {total_charts_inserted} charts/tables and "
+            f"{total_paper_figures_inserted} paper figures across all sections",
+            log_callback,
+        )
 
         # Insert research framework
         if state.research_framework:
@@ -781,6 +988,7 @@ class AcademicGOUWorkflow:
         mainstream: List[Paper],
         focus: List[Paper],
         refs: List[Dict[str, str]],
+        topic_context: str = "",
         log_callback: LogCallback = None,
     ) -> FigureRegistry:
         """Download open PDFs and extract traceable figures without blocking report generation."""
@@ -790,16 +998,14 @@ class AcademicGOUWorkflow:
             self._emit("[PaperFigures] Disabled by ACADEMICGOU_ENABLE_PAPER_FIGURES", log_callback)
             return registry
 
-        try:
-            max_pdfs = max(0, int(os.getenv("ACADEMICGOU_MAX_FIGURE_PDFS", "3")))
-            max_per_pdf = max(1, int(os.getenv("ACADEMICGOU_MAX_FIGURES_PER_PDF", "3")))
-        except Exception:
-            max_pdfs, max_per_pdf = 3, 3
-        if max_pdfs <= 0:
+        max_pdfs = self._resolve_limit(self.max_figure_pdfs, "ACADEMICGOU_MAX_FIGURE_PDFS", 3, min_value=0)
+        max_per_pdf = self._resolve_limit(self.max_figures_per_pdf, "ACADEMICGOU_MAX_FIGURES_PER_PDF", 3, min_value=1)
+        if max_pdfs == 0:
             return registry
 
-        pdf_dir = self.output_dir / "paper_pdfs"
-        figure_dir = self.output_dir / "paper_figures"
+        project_dir = self._project_artifact_dir()
+        pdf_dir = project_dir / "paper_pdfs"
+        figure_dir = project_dir / "paper_figures"
         ref_index_by_key = {
             (r.get("doi") or r.get("title") or "").strip().lower(): int(r.get("ref_index") or i)
             for i, r in enumerate(refs, 1)
@@ -808,7 +1014,7 @@ class AcademicGOUWorkflow:
         processed = 0
         seen = set()
         for paper in mainstream + focus:
-            if processed >= max_pdfs:
+            if max_pdfs is not None and processed >= max_pdfs:
                 break
             key = (paper.doi or paper.title).strip().lower()
             if not key or key in seen:
@@ -816,6 +1022,9 @@ class AcademicGOUWorkflow:
             seen.add(key)
             source_ref_index = ref_index_by_key.get(key, 0)
             if not source_ref_index:
+                continue
+            if topic_context and not self._paper_relevant_to_project(paper, topic_context):
+                self._emit(f"[PaperFigures] Skipped reference [{source_ref_index}] by project relevance filter", log_callback)
                 continue
             try:
                 pdf_path = download_open_pdf(paper, pdf_dir)
@@ -829,15 +1038,43 @@ class AcademicGOUWorkflow:
                     output_dir=figure_dir,
                     max_figures=max_per_pdf,
                 )
-                registry.extend(assets)
-                self._emit(f"[PaperFigures] Extracted {len(assets)} figures from reference [{source_ref_index}]", log_callback)
+                relevant_assets = [
+                    asset for asset in assets
+                    if figure_asset_is_relevant(asset, topic_context)
+                ]
+                registry.extend(relevant_assets)
+                skipped = len(assets) - len(relevant_assets)
+                suffix = f", skipped {skipped} by relevance filter" if skipped else ""
+                self._emit(
+                    f"[PaperFigures] Extracted {len(relevant_assets)} relevant figures from reference "
+                    f"[{source_ref_index}]{suffix}",
+                    log_callback,
+                )
             except Exception as exc:
                 self._emit(f"[PaperFigures] Skipped reference [{source_ref_index}]: {exc}", log_callback)
 
-        registry_path = self.output_dir / "figure_registry.json"
+        registry_path = project_dir / "figure_registry.json"
         registry.save(registry_path)
         self._emit(f"[PaperFigures] Registry saved: {registry_path} ({len(registry.assets)} figures)", log_callback)
         return registry
+
+    def _paper_relevant_to_project(self, paper: Paper, topic_context: str) -> bool:
+        context_tokens = self._simple_relevance_tokens(topic_context)
+        if not context_tokens:
+            return True
+        paper_tokens = self._simple_relevance_tokens(f"{paper.title} {paper.venue} {' '.join(paper.authors or [])}")
+        return bool(context_tokens & paper_tokens)
+
+    def _simple_relevance_tokens(self, text: str) -> set[str]:
+        tokens: set[str] = set()
+        for raw in re.findall(r"[A-Za-z0-9_\-]+|[\u4e00-\u9fff]{2,}", text or ""):
+            token = raw.lower()
+            if token in {"the", "and", "for", "with", "from", "research", "study", "paper", "研究", "分析", "论文"}:
+                continue
+            tokens.add(token)
+            if re.fullmatch(r"[\u4e00-\u9fff]{3,}", token):
+                tokens.update(token[i:i + 2] for i in range(len(token) - 1))
+        return tokens
 
     def _insert_paper_figures_for_section(
         self,
@@ -846,23 +1083,84 @@ class AcademicGOUWorkflow:
         section_text: str,
         section_refs: List[Dict[str, str]],
         figure_assets: List[FigureAsset],
+        inserted_figure_ids: Optional[set[str]] = None,
     ) -> int:
         """Insert at most one traceable paper figure for a section."""
-        if not figure_assets or not section_refs:
+        if not figure_assets:
+            return 0
+        inserted_figure_ids = inserted_figure_ids if inserted_figure_ids is not None else set()
+        remaining_slots = self._remaining_paper_figure_slots(inserted_figure_ids)
+        if remaining_slots == 0:
+            return 0
+        available_assets = [asset for asset in figure_assets if asset.figure_id not in inserted_figure_ids]
+        if not available_assets:
             return 0
         ref_indexes = [int(r.get("ref_index") or 0) for r in section_refs]
+        ref_indexes.extend(self._extract_ref_indexes_from_text(section_text))
         selected = select_figures_for_section(
             section_title=section_title,
             section_text=section_text,
             section_ref_indexes=ref_indexes,
-            assets=figure_assets,
-            max_figures=1,
+            assets=available_assets,
+            max_figures=1 if remaining_slots is None else min(1, remaining_slots),
         )
         inserted = 0
         for asset in selected:
             if insert_paper_figure_into_docx(doc, asset):
+                inserted_figure_ids.add(asset.figure_id)
                 inserted += 1
         return inserted
+
+    def _insert_fallback_paper_figures(
+        self,
+        doc: Document,
+        figure_assets: List[FigureAsset],
+        inserted_figure_ids: set[str],
+        max_figures: Optional[int] = 2,
+    ) -> int:
+        """Deprecated: paper figures must be placed by section relevance, not appended at document end."""
+        _ = (doc, figure_assets, inserted_figure_ids, max_figures)
+        return 0
+
+    def _remaining_paper_figure_slots(self, inserted_figure_ids: set[str]) -> Optional[int]:
+        max_inserted = getattr(self, "max_inserted_paper_figures", None)
+        if max_inserted is None:
+            return None
+        return max(0, int(max_inserted) - len(inserted_figure_ids))
+
+    def _resolve_limit(
+        self,
+        value: Optional[int],
+        env_name: str,
+        default: int,
+        min_value: int = 0,
+    ) -> Optional[int]:
+        if value is not None:
+            return None if value < 0 else max(min_value, int(value))
+        raw = os.getenv(env_name, str(default)).strip().lower()
+        if raw in {"x", "all", "none", "unlimited", "无限", "不限"}:
+            return None
+        try:
+            return max(min_value, int(raw))
+        except Exception:
+            return default
+
+    def _extract_ref_indexes_from_text(self, text: str) -> List[int]:
+        """Extract citation indexes such as [12] or [12, 15] from section text."""
+        indexes: List[int] = []
+        for bracket in re.findall(r"\[(\d+(?:\s*[-,，、]\s*\d+)*)\]", text or ""):
+            for raw in re.split(r"[,，、]", bracket):
+                raw = raw.strip()
+                if "-" in raw:
+                    start_s, end_s = [part.strip() for part in raw.split("-", 1)]
+                    if start_s.isdigit() and end_s.isdigit():
+                        start, end = int(start_s), int(end_s)
+                        if 0 < start <= end <= start + 20:
+                            indexes.extend(range(start, end + 1))
+                    continue
+                if raw.isdigit():
+                    indexes.append(int(raw))
+        return indexes
 
     def _extract_format_spec(self, outline_text: str) -> str:
         if "[FORMAT_SPEC]" in outline_text:
@@ -1103,6 +1401,10 @@ class AcademicGOUWorkflow:
         first_title, first_level = heading_items[0]
         has_outline_title_tag = bool(re.search(r"(报告大纲|大纲|提纲)$", first_title.strip(), flags=re.IGNORECASE))
         if first_level == 1 and has_outline_title_tag:
+            return heading_items[1:]
+        second_level = heading_items[1][1]
+        title_like = bool(re.search(r"(研究|报告|论文|综述|述评)[：:，,].*(现状|缺陷|技术路线|进展|展望|机制|路径)", first_title))
+        if first_level == 1 and second_level == 1 and title_like:
             return heading_items[1:]
         return heading_items
 

@@ -128,6 +128,10 @@ class AcademicGOUGUI:
         self.enable_concurrency_var = tk.BooleanVar(value=True)
         self.search_concurrency_var = tk.StringVar(value="5")
         self.generation_concurrency_var = tk.StringVar(value="5")
+        self.max_figure_pdfs_var = tk.StringVar(value="3")
+        self.max_figures_per_pdf_var = tk.StringVar(value="3")
+        self.max_inserted_figures_var = tk.StringVar(value="2")
+        self.minimal_test_mode_var = tk.BooleanVar(value=False)
         self.reference_text: str = ""
 
         self.status_var = tk.StringVar(value="就绪")
@@ -230,23 +234,32 @@ class AcademicGOUGUI:
 
         ttk.Label(top, text="生成并发数", width=10).grid(row=13, column=0, sticky="w")
         ttk.Entry(top, textvariable=self.generation_concurrency_var, width=6).grid(row=13, column=1, sticky="w", padx=4)
+        ttk.Checkbutton(top, text="最小化测试模式", variable=self.minimal_test_mode_var).grid(row=13, column=2, sticky="w", padx=4)
 
-        ttk.Label(top, text="全局温度", width=10).grid(row=14, column=0, sticky="w")
-        ttk.Entry(top, textvariable=self.global_temp_var).grid(row=14, column=1, sticky="ew", padx=4)
-        ttk.Label(top, text="Translate/Search", width=12).grid(row=14, column=2, sticky="w")
-        ttk.Entry(top, textvariable=self.temp_translate_var, width=8).grid(row=14, column=3, sticky="w", padx=2)
+        ttk.Label(top, text="PDF下载数(x不限)", width=14).grid(row=14, column=0, sticky="w")
+        ttk.Entry(top, textvariable=self.max_figure_pdfs_var, width=8).grid(row=14, column=1, sticky="w", padx=4)
+        ttk.Label(top, text="单PDF图数(x不限)", width=14).grid(row=14, column=2, sticky="w")
+        ttk.Entry(top, textvariable=self.max_figures_per_pdf_var, width=8).grid(row=14, column=3, sticky="w", padx=4)
 
-        ttk.Label(top, text="Brief/Abstract", width=12).grid(row=15, column=0, sticky="w")
-        ttk.Entry(top, textvariable=self.temp_brief_var).grid(row=15, column=1, sticky="ew", padx=4)
-        ttk.Label(top, text="Outline", width=10).grid(row=15, column=2, sticky="w")
-        ttk.Entry(top, textvariable=self.temp_outline_var).grid(row=15, column=3, sticky="ew", padx=4)
+        ttk.Label(top, text="插入图数(x不限)", width=14).grid(row=15, column=0, sticky="w")
+        ttk.Entry(top, textvariable=self.max_inserted_figures_var, width=8).grid(row=15, column=1, sticky="w", padx=4)
 
-        ttk.Label(top, text="Search/Report", width=12).grid(row=16, column=0, sticky="w")
-        ttk.Entry(top, textvariable=self.temp_search_var).grid(row=16, column=1, sticky="ew", padx=4)
-        ttk.Label(top, text="Report", width=10).grid(row=16, column=2, sticky="w")
-        ttk.Entry(top, textvariable=self.temp_report_var).grid(row=16, column=3, sticky="ew", padx=4)
+        ttk.Label(top, text="全局温度", width=10).grid(row=16, column=0, sticky="w")
+        ttk.Entry(top, textvariable=self.global_temp_var).grid(row=16, column=1, sticky="ew", padx=4)
+        ttk.Label(top, text="Translate/Search", width=12).grid(row=16, column=2, sticky="w")
+        ttk.Entry(top, textvariable=self.temp_translate_var, width=8).grid(row=16, column=3, sticky="w", padx=2)
+
+        ttk.Label(top, text="Brief/Abstract", width=12).grid(row=17, column=0, sticky="w")
+        ttk.Entry(top, textvariable=self.temp_brief_var).grid(row=17, column=1, sticky="ew", padx=4)
+        ttk.Label(top, text="Outline", width=10).grid(row=17, column=2, sticky="w")
+        ttk.Entry(top, textvariable=self.temp_outline_var).grid(row=17, column=3, sticky="ew", padx=4)
+
+        ttk.Label(top, text="Search/Report", width=12).grid(row=18, column=0, sticky="w")
+        ttk.Entry(top, textvariable=self.temp_search_var).grid(row=18, column=1, sticky="ew", padx=4)
+        ttk.Label(top, text="Report", width=10).grid(row=18, column=2, sticky="w")
+        ttk.Entry(top, textvariable=self.temp_report_var).grid(row=18, column=3, sticky="ew", padx=4)
         self.deepseek_toggle_btn = ttk.Button(top, command=self._toggle_deepseek_thinking)
-        self.deepseek_toggle_btn.grid(row=17, column=0, columnspan=2, sticky="w", padx=4, pady=(4, 0))
+        self.deepseek_toggle_btn.grid(row=19, column=0, columnspan=2, sticky="w", padx=4, pady=(4, 0))
         self._refresh_deepseek_toggle_button()
 
         for i in range(4):
@@ -512,6 +525,10 @@ class AcademicGOUGUI:
             self.enable_concurrency_var.set(bool(data.get("enable_concurrency", self.enable_concurrency_var.get())))
             self.search_concurrency_var.set(str(data.get("search_concurrency", self.search_concurrency_var.get())))
             self.generation_concurrency_var.set(str(data.get("generation_concurrency", self.generation_concurrency_var.get())))
+            self.max_figure_pdfs_var.set(str(data.get("max_figure_pdfs", self.max_figure_pdfs_var.get())))
+            self.max_figures_per_pdf_var.set(str(data.get("max_figures_per_pdf", self.max_figures_per_pdf_var.get())))
+            self.max_inserted_figures_var.set(str(data.get("max_inserted_figures", self.max_inserted_figures_var.get())))
+            self.minimal_test_mode_var.set(bool(data.get("minimal_test_mode", self.minimal_test_mode_var.get())))
             self.deepseek_disable_thinking_var.set(
                 bool(data.get("deepseek_disable_thinking", self.deepseek_disable_thinking_var.get()))
             )
@@ -547,6 +564,10 @@ class AcademicGOUGUI:
             "enable_concurrency": bool(self.enable_concurrency_var.get()),
             "search_concurrency": self.search_concurrency_var.get().strip(),
             "generation_concurrency": self.generation_concurrency_var.get().strip(),
+            "max_figure_pdfs": self.max_figure_pdfs_var.get().strip(),
+            "max_figures_per_pdf": self.max_figures_per_pdf_var.get().strip(),
+            "max_inserted_figures": self.max_inserted_figures_var.get().strip(),
+            "minimal_test_mode": bool(self.minimal_test_mode_var.get()),
             "enable_page_limit": bool(self.enable_page_limit_var.get()),
             "page_limit": self.page_limit_var.get().strip(),
             "global_temp": self.global_temp_var.get().strip(),
@@ -566,6 +587,20 @@ class AcademicGOUGUI:
         except Exception as e:
             self._append_log(f"⚠ 保存本地记忆失败: {e}")
 
+    def _parse_limit_value(self, value: str, label: str) -> Optional[int]:
+        text = (value or "").strip().lower()
+        if text in {"x", "all", "none", "unlimited", "无限", "不限"}:
+            return None
+        if not text:
+            raise ValueError(f"{label}不能为空；请输入非负整数，或输入 x 表示不限制")
+        try:
+            parsed = int(text)
+        except ValueError as exc:
+            raise ValueError(f"{label}必须是非负整数，或输入 x 表示不限制") from exc
+        if parsed < 0:
+            raise ValueError(f"{label}不能小于 0；输入 x 表示不限制")
+        return parsed
+
     def start(self) -> None:
         if self.worker_thread and self.worker_thread.is_alive():
             messagebox.showwarning("提示", "当前已有任务在运行中")
@@ -573,7 +608,7 @@ class AcademicGOUGUI:
         if not self.topic_var.get().strip() or not self.interest_var.get().strip():
             messagebox.showwarning("提示", "请填写研究主题和兴趣点")
             return
-        if not self.api_key_var.get().strip():
+        if not self.minimal_test_mode_var.get() and not self.api_key_var.get().strip():
             messagebox.showwarning("提示", "请填写API Key")
             return
 
@@ -637,6 +672,9 @@ class AcademicGOUGUI:
                 enable_concurrency = bool(self.enable_concurrency_var.get())
                 search_conc = int(self.search_concurrency_var.get().strip() or "5")
                 gen_conc = int(self.generation_concurrency_var.get().strip() or "5")
+                max_figure_pdfs = self._parse_limit_value(self.max_figure_pdfs_var.get(), "PDF下载数")
+                max_figures_per_pdf = self._parse_limit_value(self.max_figures_per_pdf_var.get(), "单PDF图数")
+                max_inserted_figures = self._parse_limit_value(self.max_inserted_figures_var.get(), "插入图数")
                 workflow = AcademicGOUWorkflow(
                     language=self.lang_var.get().strip(),
                     output_dir=Path(self.output_dir_var.get().strip()),
@@ -645,6 +683,10 @@ class AcademicGOUGUI:
                     enable_concurrency=enable_concurrency,
                     search_concurrency=search_conc,
                     generation_concurrency=gen_conc,
+                    max_figure_pdfs=max_figure_pdfs,
+                    max_figures_per_pdf=max_figures_per_pdf,
+                    max_inserted_paper_figures=max_inserted_figures,
+                    minimal_test_mode=bool(self.minimal_test_mode_var.get()),
                 )
                 overrides = {
                     "brief_prompt": self.prompt_brief.get().strip(),
@@ -672,7 +714,7 @@ class AcademicGOUGUI:
                 year_to = int(m.group(2))
                 main_rows = int(self.mainstream_rows_var.get().strip() or "30")
                 focus_rows = int(self.focus_rows_var.get().strip() or "15")
-                if main_rows < 20 or focus_rows < 1:
+                if not self.minimal_test_mode_var.get() and (main_rows < 20 or focus_rows < 1):
                     raise ValueError("首轮数量需>=20，Focus数量需>=1")
 
                 with redirect_stdout(_GuiStream(self.log_queue, sys.__stdout__)), redirect_stderr(_GuiStream(self.log_queue, sys.__stderr__)):

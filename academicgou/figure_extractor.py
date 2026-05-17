@@ -4,7 +4,7 @@ import hashlib
 import logging
 import re
 from pathlib import Path
-from typing import List
+from typing import List, Optional
 
 from .figure_assets import FigureAsset, normalize_figure_caption
 from .models import Paper
@@ -22,7 +22,7 @@ def extract_figures_from_pdf(
     paper: Paper,
     source_ref_index: int,
     output_dir: Path,
-    max_figures: int = 3,
+    max_figures: Optional[int] = 3,
 ) -> List[FigureAsset]:
     """Extract raster figures from a PDF with traceable source metadata."""
     try:
@@ -46,12 +46,12 @@ def extract_figures_from_pdf(
 
     try:
         for page_index in range(len(doc)):
-            if len(assets) >= max_figures:
+            if max_figures is not None and len(assets) >= max_figures:
                 break
             page = doc[page_index]
             caption = _find_caption(page.get_text("text") or "", fallback_title=paper.title)
             for image_info in page.get_images(full=True):
-                if len(assets) >= max_figures:
+                if max_figures is not None and len(assets) >= max_figures:
                     break
                 xref = image_info[0]
                 try:

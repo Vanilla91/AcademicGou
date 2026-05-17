@@ -95,6 +95,28 @@ NUMBER_PATTERN = re.compile(
 
 PERCENT_PATTERN = re.compile(r"(\d+(?:\.\d+)?)\s*[%％]")
 
+METRIC_KEYWORDS: List[Tuple[str, str]] = [
+    ("玻璃化转变温度", "玻璃化转变温度"),
+    ("热膨胀系数", "热膨胀系数"),
+    ("体积电阻率", "体积电阻率"),
+    ("击穿场强", "击穿强度"),
+    ("击穿强度", "击穿强度"),
+    ("导热系数", "导热系数"),
+    ("介质损耗", "介质损耗"),
+    ("介电常数", "介电常数"),
+    ("电阻率", "电阻率"),
+    ("导热", "导热系数"),
+    ("击穿", "击穿强度"),
+    ("介电", "介电性能"),
+    ("损耗", "介质损耗"),
+    ("温度", "温度"),
+    ("寿命", "寿命"),
+    ("效率", "效率"),
+    ("占比", "占比"),
+]
+
+GENERIC_SERIES_NAMES = {"指标", "数值", "项目", "类别", "对比项", "变化幅度"}
+
 COMPARISON_SENTENCE_PATTERNS = [
     re.compile(r"(\S+?)\s*(?:从|由)\s*([\d.]+)\s*(?:增[加长]|提高|上升|升高)(?:到|至|为)\s*([\d.]+)"),
     re.compile(r"(\S+?)\s*(?:从|由)\s*([\d.]+)\s*(?:下[降跌]|减少|降低)(?:到|至|为)\s*([\d.]+)"),
@@ -258,7 +280,7 @@ def _classify_paragraph(para: str, p_idx: int, section_title: str) -> Optional[D
     chart_data = _build_chart_data(para, best_type, detection.title)
     if chart_data and _chart_data_is_meaningful(chart_data):
         detection.chart_data = chart_data
-        if not detection.table_data:
+        if not detection.table_data or _table_data_looks_generic(detection.table_data):
             detection.table_data = _table_from_chart_data(chart_data)
     elif chart_data and not detection.table_data:
         detection.table_data = _table_from_chart_data(chart_data)
@@ -295,23 +317,32 @@ def _has_ordered_sequence(text: str) -> bool:
 
 def _derive_title(text: str, section_title: str, comp_type: ComparisonType) -> str:
     """Derive a sensible chart/table title from text."""
-    type_labels = {
-        ComparisonType.TREND: "趋势变化",
-        ComparisonType.PROPORTION: "占比分布",
-        ComparisonType.RANKING: "对比排名",
-        ComparisonType.CORRELATION: "相关性分析",
-        ComparisonType.TABLE: "数据汇总",
-    }
-    label = type_labels.get(comp_type, "数据对比")
+    label = _comparison_type_label(comp_type)
 
-    # Try to find a key noun phrase
-    key_phrase_m = re.search(r"(\S{2,12}(?:指标|参数|性能|效率|强度|温度|电压|电流|频率|时间|年限|材料|方法|模型|方案))", text)
+    metric = _metric_name_from_text(text)
+    if metric:
+        return f"{metric}{label}"
+
+    explicit_title_m = re.search(
+        r"([\u4e00-\u9fffA-Za-z0-9（）()/·\-]{2,24}(?:对比排名|对比分析|趋势变化|占比分布|相关性分析|数据汇总))",
+        text,
+    )
+    if explicit_title_m:
+        return _clean_title_phrase(explicit_title_m.group(1))
+
+    if section_title and section_title.strip():
+        return f"{_clean_title_phrase(section_title)}{label}"
+
+    key_phrase_m = re.search(
+        r"([\u4e00-\u9fffA-Za-z0-9（）()/·\-]{2,12}(?:指标|参数|性能|效率|强度|电压|电流|频率|时间|年限|材料|方法|模型|方案))",
+        text,
+    )
     if key_phrase_m:
-        return f"{key_phrase_m.group(1)}{label}"
+        return f"{_clean_title_phrase(key_phrase_m.group(1))}{label}"
 
     # Use first 30 chars as context
-    context = text[:60].replace("\n", " ")
-    return f"{context}...的{label}"
+    context = _clean_title_phrase(text[:30].replace("\n", " "))
+    return f"{context}的{label}"
 
 
 def _extract_table_from_text(text: str) -> Optional[TableData]:
@@ -381,12 +412,16 @@ def _extract_table_from_text(text: str) -> Optional[TableData]:
 
 def _build_chart_data(text: str, comp_type: ComparisonType, title: str) -> Optional[ChartData]:
     """Build structured chart data from detected comparison text."""
-    categories, values, unit = _extract_chart_points(text)
+    categories, values, unit, selected_metric = _extract_chart_points(text, include_metric=True)
     if len(categories) < 2 or len(values) < 2:
         return None
+    if comp_type == ComparisonType.PROPORTION and not _looks_like_part_whole_distribution(text, values, unit):
+        return None
+    if selected_metric and not title.startswith(selected_metric):
+        title = f"{selected_metric}{_comparison_type_label(comp_type)}"
     ctype = _choose_chart_type(comp_type, values)
-    x_label, y_label = _infer_axis_labels(text, comp_type, categories, unit)
-    series = [SeriesData(name=_infer_series_name(text, title, comp_type, unit), values=values)]
+    x_label, y_label = _infer_axis_labels(text, comp_type, categories, unit, selected_metric)
+    series = [SeriesData(name=_infer_series_name(text, title, comp_type, unit, selected_metric), values=values)]
     if comp_type == ComparisonType.TREND and len(values) >= 3:
         change_rates = _derive_change_rate(values)
         if change_rates and any(abs(v) > 0.01 for v in change_rates):
@@ -402,7 +437,7 @@ def _build_chart_data(text: str, comp_type: ComparisonType, title: str) -> Optio
     )
 
 
-def _extract_chart_points(text: str) -> Tuple[List[str], List[float], str]:
+def _extract_chart_points(text: str, include_metric: bool = False):
     categories: List[str] = []
     values: List[float] = []
     units: List[str] = []
@@ -417,45 +452,132 @@ def _extract_chart_points(text: str) -> Tuple[List[str], List[float], str]:
         return categories, values, _pick_unit(units)
 
     label_number = re.compile(
-        r"([\u4e00-\u9fffA-Za-z][\u4e00-\u9fffA-Za-z0-9/·\-（）()]{1,24}?)"
+        r"([\u4e00-\u9fffA-Za-z][\u4e00-\u9fffA-Za-z0-9/·\-（）()]{1,28}?)"
         r"(?:为|达|达到|约为|提升至|降低至|增加至|下降至|占比|占|是|:|：)"
         r"\s*(\d+(?:\.\d+)?)\s*([%％A-Za-zμΩ℃°/·-]*)"
     )
+    grouped_points: Dict[str, List[Tuple[str, float, str]]] = {}
+    last_metric = ""
     for label, val, unit in label_number.findall(text):
-        label = _clean_category_label(label)
-        if not label:
+        metric = _metric_name_from_text(label)
+        category = _category_from_metric_label(label, metric)
+        if not category:
             continue
-        categories.append(label)
-        values.append(_safe_float(val))
-        if unit:
-            units.append(unit)
-        if len(categories) >= 12:
+        if not metric and last_metric:
+            metric = last_metric
+        if metric:
+            last_metric = metric
+        grouped_points.setdefault(metric or "", []).append((category, _safe_float(val), unit))
+        if sum(len(points) for points in grouped_points.values()) >= 12:
             break
 
-    if len(categories) >= 2:
-        return categories, values, _pick_unit(units)
+    selected_metric, selected_points = _select_metric_group(grouped_points)
+    if len(selected_points) >= 2:
+        for category, value, unit in selected_points[:12]:
+            categories.append(category)
+            values.append(value)
+            if unit:
+                units.append(unit)
+        result = (categories, values, _pick_unit(units), selected_metric)
+        return result if include_metric else result[:3]
 
+    fallback_groups: Dict[str, List[Tuple[str, float, str]]] = {}
+    last_metric = ""
     numbers = re.findall(r"(\d+(?:\.\d+)?)\s*([%％A-Za-zμΩ℃°/·-]*)", text)
     for idx, (num, unit) in enumerate(numbers[:12], 1):
         label = _nearby_label_for_number(text, num)
         if not label:
             continue
-        categories.append(label)
-        values.append(_safe_float(num))
+        metric = _metric_name_from_text(label)
+        category = _category_from_metric_label(label, metric) or label
+        if not metric and last_metric:
+            metric = last_metric
+        if metric:
+            last_metric = metric
+        fallback_groups.setdefault(metric or "", []).append((category, _safe_float(num), unit))
+    selected_metric, selected_points = _select_metric_group(fallback_groups)
+    for category, value, unit in selected_points[:12]:
+        categories.append(category)
+        values.append(value)
         if unit:
             units.append(unit)
-    return categories, values, _pick_unit(units)
+    result = (categories, values, _pick_unit(units), selected_metric)
+    return result if include_metric else result[:3]
 
 
 def _clean_category_label(label: str) -> str:
     label = re.sub(r"^[，。、；;：:\s]+", "", label.strip())
-    label = re.sub(r"(分别|其中|相比|与|在|当|可|能够|材料|指标)$", "", label).strip()
+    label = re.sub(r"^(而|上述)", "", label).strip()
+    label = re.sub(r"(分别|其中|相比|与|在|当|可|能够|常可|通常|仅|材料|指标|的)$", "", label).strip()
     label = re.sub(r"\s+", "", label)
+    if label in {"其", "前者", "后者"}:
+        return label
     if len(label) < 2 or len(label) > 24:
+        return ""
+    if re.search(r"(需在|高达|乃至|超过|达到|降低|提升|产生|形成|揭示|分析|讨论|重点)", label):
+        return ""
+    if re.search(r"(为|达|占|是)$", label):
         return ""
     if re.fullmatch(r"(通过|利用|基于|由于|因此|同时|此外|例如|其中|采样|数据点|观测值|样本|指标值)", label):
         return ""
     return label
+
+
+def _clean_title_phrase(title: str) -> str:
+    title = re.sub(r"\s+", "", title.strip())
+    title = re.sub(r"^[，。、；;：:的而与及和在由从基于]+", "", title)
+    title = re.sub(r"^(据|由于|源于|来自|接转化为|转化为|体现为)", "", title)
+    title = re.sub(r"^(其|该|此|上述|独特的)", "", title)
+    title = re.sub(r"[，。、；;：:]+$", "", title)
+    return title or "数据"
+
+
+def _comparison_type_label(comp_type: ComparisonType) -> str:
+    type_labels = {
+        ComparisonType.TREND: "趋势变化",
+        ComparisonType.PROPORTION: "占比分布",
+        ComparisonType.RANKING: "对比排名",
+        ComparisonType.CORRELATION: "相关性分析",
+        ComparisonType.TABLE: "数据汇总",
+    }
+    return type_labels.get(comp_type, "数据对比")
+
+
+def _metric_name_from_text(text: str) -> str:
+    matches = [(text.find(key), len(key), name) for key, name in METRIC_KEYWORDS if key in text]
+    if not matches:
+        return ""
+    _, _, name = min(matches, key=lambda item: (item[0], -item[1]))
+    return name
+
+
+def _category_from_metric_label(label: str, metric: str) -> str:
+    raw = label.strip()
+    if metric:
+        metric_keys = [key for key, name in METRIC_KEYWORDS if name == metric and key in raw]
+        metric_key = max(metric_keys, key=len) if metric_keys else metric
+        before = raw.split(metric_key, 1)[0] if metric_key in raw else raw
+        category = before or raw.replace(metric_key, "")
+    else:
+        category = raw
+    category = re.split(r"[，。、；;：:]", category)[-1]
+    category = re.sub(r"(的)?(?:常可|通常|一般|约|仅|可达|超过|达到|表现为)$", "", category)
+    category = re.sub(r"(的)?(?:系数|强度|温度|电阻率|性能)$", "", category)
+    category = _clean_category_label(category)
+    if category in {"前者", "后者"}:
+        return category
+    return category
+
+
+def _select_metric_group(grouped_points: Dict[str, List[Tuple[str, float, str]]]) -> Tuple[str, List[Tuple[str, float, str]]]:
+    if not grouped_points:
+        return "", []
+    metric_groups = {metric: points for metric, points in grouped_points.items() if metric and len(points) >= 2}
+    if metric_groups:
+        metric, points = max(metric_groups.items(), key=lambda item: len(item[1]))
+        return metric, points
+    untyped_points = grouped_points.get("", [])
+    return ("", untyped_points) if len(untyped_points) >= 2 else ("", [])
 
 
 def _nearby_label_for_number(text: str, number: str) -> str:
@@ -484,7 +606,25 @@ def _choose_chart_type(comp_type: ComparisonType, values: List[float]) -> str:
     return "bar"
 
 
-def _infer_axis_labels(text: str, comp_type: ComparisonType, categories: List[str], unit: str) -> Tuple[str, str]:
+def _looks_like_part_whole_distribution(text: str, values: List[float], unit: str) -> bool:
+    normalized_unit = unit.replace("％", "%").strip()
+    if normalized_unit == "%":
+        return True
+    if normalized_unit:
+        return False
+    if re.search(r"(占比|占据|比例|份额|构成|分布|百分比|percent|share|ratio)", text, flags=re.IGNORECASE):
+        return True
+    total = sum(values)
+    return 98 <= total <= 102
+
+
+def _infer_axis_labels(
+    text: str,
+    comp_type: ComparisonType,
+    categories: List[str],
+    unit: str,
+    preferred_metric: str = "",
+) -> Tuple[str, str]:
     if categories and all(re.fullmatch(r"(?:19|20)\d{2}", c) for c in categories):
         x_label = "年份"
     elif comp_type == ComparisonType.PROPORTION:
@@ -493,15 +633,17 @@ def _infer_axis_labels(text: str, comp_type: ComparisonType, categories: List[st
         x_label = "对象/方案"
     else:
         x_label = "比较对象"
-    metric = "指标值"
-    for key, name in [("导热", "导热系数"), ("击穿", "击穿强度"), ("介电", "介电性能"), ("损耗", "介质损耗"), ("温度", "温度"), ("寿命", "寿命"), ("效率", "效率"), ("占比", "占比")]:
-        if key in text:
-            metric = name
-            break
+    metric = preferred_metric or _metric_name_from_text(text) or "指标值"
     return x_label, f"{metric}({unit})" if unit else metric
 
 
-def _infer_series_name(text: str, title: str, comp_type: ComparisonType, unit: str) -> str:
+def _infer_series_name(
+    text: str,
+    title: str,
+    comp_type: ComparisonType,
+    unit: str,
+    preferred_metric: str = "",
+) -> str:
     if comp_type == ComparisonType.PROPORTION:
         base = "占比"
     elif comp_type == ComparisonType.TREND:
@@ -512,10 +654,9 @@ def _infer_series_name(text: str, title: str, comp_type: ComparisonType, unit: s
         base = "对比指标值"
     else:
         base = "统计指标值"
-    for key, name in [("导热", "导热性能"), ("击穿", "击穿强度"), ("寿命", "寿命指标"), ("效率", "效率指标"), ("介电", "介电指标")]:
-        if key in text or key in title:
-            base = name
-            break
+    metric = preferred_metric or _metric_name_from_text(title) or _metric_name_from_text(text)
+    if metric:
+        base = metric
     return f"{base}({unit})" if unit else base
 
 
@@ -556,6 +697,11 @@ def _table_from_chart_data(chart_data: ChartData) -> TableData:
             row.append(f"{series.values[idx]:.3g}" if idx < len(series.values) else "")
         rows.append(row)
     return TableData(title=f"{chart_data.title}（数据分析表）", headers=headers, rows=rows)
+
+
+def _table_data_looks_generic(table_data: TableData) -> bool:
+    headers = {str(header).strip() for header in table_data.headers}
+    return bool(headers) and headers.issubset(GENERIC_SERIES_NAMES)
 
 
 def _safe_float(s: str) -> float:

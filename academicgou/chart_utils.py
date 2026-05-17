@@ -120,9 +120,9 @@ def generate_chart_image(chart_data: ChartData, output_dir: Path) -> Optional[st
             _draw_bar_chart(ax, chart_data, colors)
 
         ax.set_title(chart_data.title, fontsize=13, fontweight="bold", pad=12)
-        if chart_data.x_label:
+        if ctype != "pie" and chart_data.x_label:
             ax.set_xlabel(chart_data.x_label, fontsize=10)
-        if chart_data.y_label:
+        if ctype != "pie" and chart_data.y_label:
             ax.set_ylabel(chart_data.y_label, fontsize=10)
 
         fig.tight_layout()

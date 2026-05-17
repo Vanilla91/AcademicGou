@@ -1,0 +1,50 @@
+{
+  "version": 1,
+  "total_figures": 4,
+  "assets": [
+    {
+      "figure_id": "fig_266594adc1",
+      "source_ref_index": "32",
+      "source_title": "Development of a Wireless Data Transmission System used for Power Transformer On-line Calibration",
+      "source_doi": "10.2991/icimm-15.2015.226",
+      "source_url": "https://www.semanticscholar.org/paper/6f0ec0c171ca9d7f0e4f52c601008d331c19c87a",
+      "page": "5",
+      "caption": "Fig.6.",
+      "image_path": "E:\\academic-thesis-ai-local\\tests\\outputs\\academicgou\\paper_figures\\fig_266594adc1.png",
+      "license_note": "Open-access or user-authorized source; verify reuse rights before publication."
+    },
+    {
+      "figure_id": "fig_61865771d3",
+      "source_ref_index": "49",
+      "source_title": "A processable high thermal conductivity epoxy composites with multi-scale particles for high-frequency electrical insulation",
+      "source_doi": "10.1007/s42114-024-00914-6",
+      "source_url": "https://www.semanticscholar.org/paper/23112118e180120be5ff570bae7c623fb9ed4020",
+      "page": "5",
+      "caption": "Fig. 1 a Preparation process of multi-scale particles EPR composites.",
+      "image_path": "E:\\academic-thesis-ai-local\\tests\\outputs\\academicgou\\paper_figures\\fig_61865771d3.jpeg",
+      "license_note": "Open-access or user-authorized source; verify reuse rights before publication."
+    },
+    {
+      "figure_id": "fig_cb6430cd6d",
+      "source_ref_index": "49",
+      "source_title": "A processable high thermal conductivity epoxy composites with multi-scale particles for high-frequency electrical insulation",
+      "source_doi": "10.1007/s42114-024-00914-6",
+      "source_url": "https://www.semanticscholar.org/paper/23112118e180120be5ff570bae7c623fb9ed4020",
+      "page": "8",
+      "caption": "Fig. 2 a Thermal conductivity and enhancement rate of EPR com-",
+      "image_path": "E:\\academic-thesis-ai-local\\tests\\outputs\\academicgou\\paper_figures\\fig_cb6430cd6d.png",
+      "license_note": "Open-access or user-authorized source; verify reuse rights before publication."
+    },
+    {
+      "figure_id": "fig_f7c29d76ea",
+      "source_ref_index": "49",
+      "source_title": "A processable high thermal conductivity epoxy composites with multi-scale particles for high-frequency electrical insulation",
+      "source_doi": "10.1007/s42114-024-00914-6",
+      "source_url": "https://www.semanticscholar.org/paper/23112118e180120be5ff570bae7c623fb9ed4020",
+      "page": "10",
+      "caption": "Fig. 3 Radar plot for the com-",
+      "image_path": "E:\\academic-thesis-ai-local\\tests\\outputs\\academicgou\\paper_figures\\fig_f7c29d76ea.jpeg",
+      "license_note": "Open-access or user-authorized source; verify reuse rights before publication."
+    }
+  ]
+}

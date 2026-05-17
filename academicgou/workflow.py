@@ -5,6 +5,7 @@ from typing import Callable, Optional, Any, Dict, List
 import math
 import logging
 import re
+import os
 from datetime import datetime
 from collections import Counter
 from urllib.parse import urlparse
@@ -24,6 +25,11 @@ from .chart_utils import (
     insert_research_framework_section,
     insert_comparison_table,
 )
+from .figure_assets import FigureAsset, FigureRegistry
+from .figure_extractor import extract_figures_from_pdf
+from .figure_inserter import insert_paper_figure_into_docx
+from .figure_selector import select_figures_for_section
+from .paper_pdf_fetcher import download_open_pdf
 
 
 PhaseCallback = Optional[Callable[[int, int, str], None]]
@@ -308,6 +314,13 @@ class AcademicGOUWorkflow:
         # 4) 草稿生成 + 最终确认 + DOCX导出
         self._call_phase(phase_callback, 4, total, "研究报告生成与导出")
         verified_refs = self._build_verified_references(state.mainstream_papers, state.focus_papers)
+        figure_registry = self._collect_paper_figures(
+            state.mainstream_papers,
+            state.focus_papers,
+            verified_refs,
+            log_callback=log_callback,
+        )
+        state.figure_assets = [asset.to_dict() for asset in figure_registry.assets]
         heading_items = self._extract_headings_with_levels(state.report_outline)
         self._emit(
             f"[AcademicGOU] Parsed headings before depth-limit: total={len(heading_items)} | "
@@ -405,6 +418,14 @@ class AcademicGOUWorkflow:
                 doc, cleaned_text, heading, chart_dir,
             )
             total_charts_inserted += inserted
+            section_refs = self._select_references_for_heading(heading, verified_refs, top_k=10)
+            total_charts_inserted += self._insert_paper_figures_for_section(
+                doc,
+                heading,
+                cleaned_text,
+                section_refs=section_refs,
+                figure_assets=figure_registry.assets,
+            )
         self._emit(f"[AcademicGOU] Auto-inserted {total_charts_inserted} charts/tables across all sections", log_callback)
 
         # Insert research framework
@@ -744,6 +765,7 @@ class AcademicGOUWorkflow:
             seen.add(key)
             refs.append(
                 {
+                    "ref_index": str(len(refs) + 1),
                     "title": p.title,
                     "year": str(p.year),
                     "authors": ", ".join(p.authors[:5]) if p.authors else "Unknown",
@@ -753,6 +775,94 @@ class AcademicGOUWorkflow:
                 }
             )
         return refs
+
+    def _collect_paper_figures(
+        self,
+        mainstream: List[Paper],
+        focus: List[Paper],
+        refs: List[Dict[str, str]],
+        log_callback: LogCallback = None,
+    ) -> FigureRegistry:
+        """Download open PDFs and extract traceable figures without blocking report generation."""
+        registry = FigureRegistry()
+        enabled = os.getenv("ACADEMICGOU_ENABLE_PAPER_FIGURES", "true").lower() not in {"0", "false", "no"}
+        if not enabled:
+            self._emit("[PaperFigures] Disabled by ACADEMICGOU_ENABLE_PAPER_FIGURES", log_callback)
+            return registry
+
+        try:
+            max_pdfs = max(0, int(os.getenv("ACADEMICGOU_MAX_FIGURE_PDFS", "3")))
+            max_per_pdf = max(1, int(os.getenv("ACADEMICGOU_MAX_FIGURES_PER_PDF", "3")))
+        except Exception:
+            max_pdfs, max_per_pdf = 3, 3
+        if max_pdfs <= 0:
+            return registry
+
+        pdf_dir = self.output_dir / "paper_pdfs"
+        figure_dir = self.output_dir / "paper_figures"
+        ref_index_by_key = {
+            (r.get("doi") or r.get("title") or "").strip().lower(): int(r.get("ref_index") or i)
+            for i, r in enumerate(refs, 1)
+        }
+
+        processed = 0
+        seen = set()
+        for paper in mainstream + focus:
+            if processed >= max_pdfs:
+                break
+            key = (paper.doi or paper.title).strip().lower()
+            if not key or key in seen:
+                continue
+            seen.add(key)
+            source_ref_index = ref_index_by_key.get(key, 0)
+            if not source_ref_index:
+                continue
+            try:
+                pdf_path = download_open_pdf(paper, pdf_dir)
+                if not pdf_path:
+                    continue
+                processed += 1
+                assets = extract_figures_from_pdf(
+                    pdf_path=pdf_path,
+                    paper=paper,
+                    source_ref_index=source_ref_index,
+                    output_dir=figure_dir,
+                    max_figures=max_per_pdf,
+                )
+                registry.extend(assets)
+                self._emit(f"[PaperFigures] Extracted {len(assets)} figures from reference [{source_ref_index}]", log_callback)
+            except Exception as exc:
+                self._emit(f"[PaperFigures] Skipped reference [{source_ref_index}]: {exc}", log_callback)
+
+        registry_path = self.output_dir / "figure_registry.json"
+        registry.save(registry_path)
+        self._emit(f"[PaperFigures] Registry saved: {registry_path} ({len(registry.assets)} figures)", log_callback)
+        return registry
+
+    def _insert_paper_figures_for_section(
+        self,
+        doc: Document,
+        section_title: str,
+        section_text: str,
+        section_refs: List[Dict[str, str]],
+        figure_assets: List[FigureAsset],
+    ) -> int:
+        """Insert at most one traceable paper figure for a section."""
+        if not figure_assets or not section_refs:
+            return 0
+        ref_indexes = [int(r.get("ref_index") or 0) for r in section_refs]
+        selected = select_figures_for_section(
+            section_title=section_title,
+            section_text=section_text,
+            section_ref_indexes=ref_indexes,
+            assets=figure_assets,
+            max_figures=1,
+        )
+        inserted = 0
+        for asset in selected:
+            if insert_paper_figure_into_docx(doc, asset):
+                inserted += 1
+        return inserted
 
     def _extract_format_spec(self, outline_text: str) -> str:
         if "[FORMAT_SPEC]" in outline_text:
@@ -1429,8 +1539,17 @@ class AcademicGOUWorkflow:
         results: List[Paper] = []
         if not queries:
             return results, 0
-        with ThreadPoolExecutor(max_workers=max_workers) as pool:
-            futs = [pool.submit(hybrid_search_recent, q, rows=rows) for q in queries]
+        with ThreadPoolExecutor(max_workers=max(1, min(max_workers, len(queries)))) as pool:
+            futs = [
+                pool.submit(
+                    hybrid_search_recent,
+                    q,
+                    rows=rows,
+                    year_from=year_from,
+                    year_to=year_to,
+                )
+                for q in queries
+            ]
             for fut in as_completed(futs):
                 try:
                     papers = fut.result() or []
@@ -1472,7 +1591,7 @@ class AcademicGOUWorkflow:
         )
         token_freq: Dict[str, int] = {}
         for p in papers:
-            text = f"{p.title} {p.venue}".lower()
+            text = f"{p.title} {p.venue} {p.abstract}".lower()
             tokens = set(re.findall(r"[a-zA-Z]{4,}|[一-鿿]{2,}", text))
             for t in tokens:
                 if t in stop_tokens or len(t) < 4:
@@ -1533,7 +1652,7 @@ class AcademicGOUWorkflow:
 
         scored = []
         for p in papers:
-            text = f"{p.title} {p.venue}".lower()
+            text = f"{p.title} {p.venue} {p.abstract}".lower()
             has_insul = any(k in text for k in ["insulation", "dielectric", "partial discharge", "electrical insulation"])
             has_power = any(k in text for k in ["transformer", "converter", "power electronic", "high-voltage", "hvdc", "solid-state transformer"])
             has_material_life = any(k in text for k in ["aging", "lifetime", "thermal", "magnetic", "epoxy", "polymer", "resin"])
@@ -1591,7 +1710,7 @@ class AcademicGOUWorkflow:
             )
             relaxed: List[tuple[float, Paper]] = []
             for p in papers:
-                text = f"{p.title} {p.venue}".lower()
+                text = f"{p.title} {p.venue} {p.abstract}".lower()
                 has_insul = any(k in text for k in ["insulation", "dielectric", "partial discharge", "electrical insulation"])
                 has_power = any(k in text for k in ["transformer", "converter", "power electronic", "high-voltage", "hvdc", "solid-state transformer"])
                 has_material_life = any(k in text for k in ["aging", "lifetime", "thermal", "magnetic", "epoxy", "polymer", "resin"])
@@ -1629,7 +1748,7 @@ class AcademicGOUWorkflow:
                 key = (p.doi or p.title).strip().lower()
                 if not key or key in existing_keys:
                     continue
-                text = f"{p.title} {p.venue}".lower()
+                text = f"{p.title} {p.venue} {p.abstract}".lower()
                 has_insul = any(k in text for k in ["insulation", "dielectric", "partial discharge", "electrical insulation"])
                 has_power = any(k in text for k in ["transformer", "converter", "power electronic", "high-voltage", "hvdc", "solid-state transformer"])
                 has_material_life = any(k in text for k in ["aging", "lifetime", "thermal", "magnetic", "epoxy", "polymer", "resin"])

@@ -15,6 +15,7 @@ PyYAML>=6.0.0,<7.0.0        # YAML frontmatter parsing
 markdown>=3.5.0,<4.0.0      # Markdown parsing
 weasyprint>=60.0,<70.0      # PDF generation (no LaTeX needed!)
 python-docx>=1.0.0,<2.0.0   # Word document generation
+PyMuPDF>=1.23.0,<2.0.0      # Local PDF figure/image extraction
 
 # === Visualization & Data Models ===
 matplotlib>=3.7.0,<4.0.0    # Chart generation for DOCX reports
@@ -36,3 +37,8 @@ tenacity>=8.2.0,<10.0.0    # Production-grade retry with exponential backoff
 # NOTE:
 # tkinter is part of Python standard library on most platforms.
 # If missing, install system package (e.g., python3-tk) instead of pip.
+
+pytest
+black
+ruff
+mypy

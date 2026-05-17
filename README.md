@@ -122,3 +122,10 @@ AcademicGOU 1.0 将大纲层级视为硬性结构约束：
 ## 开源说明
 
 本项目基于 OpenDraft 思路进行二次开发，加入 AcademicGOU GUI 工作流、中文学术生成约束、逐级大纲生成、研究框架矩阵、图表质量门槛和多后端配置。公开发布时请保留必要的上游致谢、许可证和安全说明。
+## Paper Figure References
+
+- The report workflow can extract figures from open-access PDFs or user-authorized PDFs and stores provenance in `figure_registry.json`.
+- Each inserted figure keeps its source reference index, DOI or URL, page number, caption, and local image path.
+- The default DeepSeek path selects figures from text metadata such as captions, paper titles, references, and section text. It does not require multimodal image understanding.
+- The workflow does not bypass paywalls and does not integrate Sci-Hub. Users must verify reuse rights before publishing extracted figures.
+- Optional controls: `ACADEMICGOU_ENABLE_PAPER_FIGURES=false`, `ACADEMICGOU_MAX_FIGURE_PDFS=3`, `ACADEMICGOU_MAX_FIGURES_PER_PDF=3`.

@@ -12,6 +12,8 @@ class Paper:
     doi: str
     url: str
     abstract: str = ""
+    open_access_url: str = ""
+    pdf_url: str = ""
 
 
 @dataclass
@@ -40,3 +42,4 @@ class WorkflowState:
 
     research_framework: Dict[str, str] = field(default_factory=dict)
     prompt_overrides: Dict[str, str] = field(default_factory=dict)
+    figure_assets: List[Dict[str, str]] = field(default_factory=list)

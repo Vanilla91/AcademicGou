@@ -1,6 +1,7 @@
 from academicgou.data_detector import (
     ComparisonType,
     _build_chart_data,
+    _category_from_metric_label,
     _derive_title,
 )
 
@@ -50,3 +51,8 @@ def test_temperature_thresholds_are_not_rendered_as_percentage_pie():
     chart_data = _build_chart_data(text, ComparisonType.PROPORTION, "温度占比分布")
 
     assert chart_data is None
+
+
+def test_metric_noise_is_removed_from_axis_categories():
+    assert _category_from_metric_label("铜的CTE", "热膨胀系数") == "铜"
+    assert _category_from_metric_label("环氧树脂的CTE则高", "热膨胀系数") == "环氧树脂"

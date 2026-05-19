@@ -12,9 +12,22 @@ from .figure_assets import FigureAsset, normalize_figure_caption
 
 logger = logging.getLogger(__name__)
 
+_DOC_FIGURE_COUNTER_ATTR = "_academicgou_figure_counter"
 
-def insert_paper_figure_into_docx(doc: Document, asset: FigureAsset, width_inches: float = 5.6) -> bool:
-    """Insert an extracted paper figure with provenance and reuse warning."""
+
+def _next_doc_figure_number(doc: Document) -> int:
+    value = int(getattr(doc, _DOC_FIGURE_COUNTER_ATTR, 0)) + 1
+    setattr(doc, _DOC_FIGURE_COUNTER_ATTR, value)
+    return value
+
+
+def insert_paper_figure_into_docx(
+    doc: Document,
+    asset: FigureAsset,
+    width_inches: float = 5.6,
+    figure_number: int | None = None,
+) -> bool:
+    """Insert an extracted paper figure with caption, provenance, and reuse warning."""
     image_path = Path(asset.image_path)
     if not image_path.exists():
         return False
@@ -33,10 +46,14 @@ def insert_paper_figure_into_docx(doc: Document, asset: FigureAsset, width_inche
         logger.info("Skipping paper figure image %s: %s", image_path, exc)
         return False
 
-    caption = normalize_figure_caption(asset.caption)
+    caption = normalize_figure_caption(
+        asset.caption,
+        fallback=f"引自文献[{asset.source_ref_index}]: {asset.source_title[:80]}",
+    )
     cap_para = doc.add_paragraph()
     cap_para.alignment = WD_ALIGN_PARAGRAPH.CENTER
-    cap_run = cap_para.add_run(f"图：{caption}")
+    number = figure_number if figure_number is not None else _next_doc_figure_number(doc)
+    cap_run = cap_para.add_run(f"图 {number} {caption}")
     cap_run.font.size = Pt(10)
     cap_run.font.bold = True
     cap_run.font.color.rgb = RGBColor(0x33, 0x33, 0x33)

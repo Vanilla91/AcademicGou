@@ -13,7 +13,7 @@ logger = logging.getLogger(__name__)
 
 
 CAPTION_RE = re.compile(
-    r"(?im)^\s*(?:fig(?:ure)?\.?\s*\d+|figure\s+\d+|图\s*\d+)[：:.\s].{0,240}"
+    r"(?im)^\s*(?:fig(?:ure)?\.?\s*\d+[a-z]?|figure\s+\d+[a-z]?|图\s*\d+[a-z]?)[：:.\s].{0,240}"
 )
 
 
@@ -62,6 +62,8 @@ def extract_figures_from_pdf(
                     continue
                 if len(image_bytes) < 8_000:
                     continue
+                if _is_likely_author_or_decorative_image(image_info, image_bytes, caption, page_index):
+                    continue
                 digest = hashlib.sha256(image_bytes).hexdigest()
                 if digest in seen_hashes:
                     continue
@@ -93,6 +95,41 @@ def _find_caption(page_text: str, fallback_title: str) -> str:
         if caption:
             return caption
     return f"Referenced paper figure: {fallback_title[:120]}"
+
+
+def _has_explicit_figure_caption(caption: str) -> bool:
+    return bool(re.match(r"(?i)^\s*(?:fig(?:ure)?\.?\s*\d+[a-z]?|figure\s+\d+[a-z]?|图\s*\d+[a-z]?)\b", caption or ""))
+
+
+def _is_likely_author_or_decorative_image(
+    image_info: tuple,
+    image_bytes: bytes,
+    caption: str,
+    page_index: int,
+) -> bool:
+    """Reject first-page headshots/logos when the page has no real figure caption."""
+    explicit_caption = _has_explicit_figure_caption(caption)
+    width = int(image_info[2] or 0) if len(image_info) > 2 else 0
+    height = int(image_info[3] or 0) if len(image_info) > 3 else 0
+    if width <= 0 or height <= 0:
+        return False
+
+    ratio = width / max(height, 1)
+    area = width * height
+    caption_lower = (caption or "").lower()
+    if any(term in caption_lower for term in {"author photo", "profile photo", "portrait", "headshot", "biography"}):
+        return True
+
+    if explicit_caption:
+        return False
+
+    if page_index <= 1 and 0.55 <= ratio <= 1.35 and area < 650_000:
+        return True
+    if page_index == 0 and area < 120_000:
+        return True
+    if len(image_bytes) < 20_000 and page_index <= 1:
+        return True
+    return False
 
 
 def _figure_id(paper: Paper, page: int, index: int) -> str:

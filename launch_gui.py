@@ -106,6 +106,8 @@ class AcademicGOUGUI:
         self.api_key_var = tk.StringVar()
         self.deepseek_disable_thinking_var = tk.BooleanVar(value=True)
         self.deepseek_toggle_btn: Optional[ttk.Button] = None
+        self.auto_charts_toggle_btn: Optional[ttk.Button] = None
+        self.paper_figures_toggle_btn: Optional[ttk.Button] = None
         self.provider_api_keys: dict[str, str] = {}
         self._active_provider = "deepseek"
         self.topic_var = tk.StringVar(value="固态变压器绝缘封装和绝缘材料提升")
@@ -128,6 +130,8 @@ class AcademicGOUGUI:
         self.enable_concurrency_var = tk.BooleanVar(value=True)
         self.search_concurrency_var = tk.StringVar(value="5")
         self.generation_concurrency_var = tk.StringVar(value="5")
+        self.enable_auto_charts_var = tk.BooleanVar(value=True)
+        self.enable_paper_figures_var = tk.BooleanVar(value=True)
         self.max_figure_pdfs_var = tk.StringVar(value="3")
         self.max_figures_per_pdf_var = tk.StringVar(value="3")
         self.max_inserted_figures_var = tk.StringVar(value="2")
@@ -141,6 +145,7 @@ class AcademicGOUGUI:
         self.worker_thread: Optional[threading.Thread] = None
         self.start_btn: Optional[ttk.Button] = None
         self.stop_btn: Optional[ttk.Button] = None
+        self.figure_option_widgets: list[tk.Widget] = []
 
         self.global_temp_var = tk.StringVar(value="0.55")
         self.temp_translate_var = tk.StringVar(value="0.10")
@@ -159,6 +164,8 @@ class AcademicGOUGUI:
         self._build()
         self._update_model()
         self._load_memory()
+        self._refresh_feature_toggle_buttons()
+        self._refresh_figure_options_visibility()
         self._active_provider = self.provider_var.get().strip() or "deepseek"
         self.api_key_var.set(self.provider_api_keys.get(self._active_provider, self.api_key_var.get()))
         self._update_model()
@@ -243,6 +250,7 @@ class AcademicGOUGUI:
 
         ttk.Label(top, text="插入图数(x不限)", width=14).grid(row=15, column=0, sticky="w")
         ttk.Entry(top, textvariable=self.max_inserted_figures_var, width=8).grid(row=15, column=1, sticky="w", padx=4)
+        self.figure_option_widgets = top.grid_slaves(row=14) + top.grid_slaves(row=15)
 
         ttk.Label(top, text="全局温度", width=10).grid(row=16, column=0, sticky="w")
         ttk.Entry(top, textvariable=self.global_temp_var).grid(row=16, column=1, sticky="ew", padx=4)
@@ -258,8 +266,13 @@ class AcademicGOUGUI:
         ttk.Entry(top, textvariable=self.temp_search_var).grid(row=18, column=1, sticky="ew", padx=4)
         ttk.Label(top, text="Report", width=10).grid(row=18, column=2, sticky="w")
         ttk.Entry(top, textvariable=self.temp_report_var).grid(row=18, column=3, sticky="ew", padx=4)
+        self.auto_charts_toggle_btn = ttk.Button(top, command=self._toggle_auto_charts)
+        self.auto_charts_toggle_btn.grid(row=19, column=0, sticky="w", padx=4, pady=(4, 0))
+        self.paper_figures_toggle_btn = ttk.Button(top, command=self._toggle_paper_figures)
+        self.paper_figures_toggle_btn.grid(row=19, column=1, sticky="w", padx=4, pady=(4, 0))
         self.deepseek_toggle_btn = ttk.Button(top, command=self._toggle_deepseek_thinking)
-        self.deepseek_toggle_btn.grid(row=19, column=0, columnspan=2, sticky="w", padx=4, pady=(4, 0))
+        self.deepseek_toggle_btn.grid(row=19, column=2, columnspan=2, sticky="w", padx=4, pady=(4, 0))
+        self._refresh_feature_toggle_buttons()
         self._refresh_deepseek_toggle_button()
 
         for i in range(4):
@@ -305,6 +318,23 @@ class AcademicGOUGUI:
         self.deepseek_disable_thinking_var.set(not self.deepseek_disable_thinking_var.get())
         self._refresh_deepseek_toggle_button()
 
+    def _toggle_auto_charts(self) -> None:
+        self.enable_auto_charts_var.set(not self.enable_auto_charts_var.get())
+        self._refresh_feature_toggle_buttons()
+
+    def _toggle_paper_figures(self) -> None:
+        self.enable_paper_figures_var.set(not self.enable_paper_figures_var.get())
+        self._refresh_feature_toggle_buttons()
+        self._refresh_figure_options_visibility()
+
+    def _refresh_feature_toggle_buttons(self) -> None:
+        if self.auto_charts_toggle_btn:
+            status = "ON" if self.enable_auto_charts_var.get() else "OFF"
+            self.auto_charts_toggle_btn.configure(text=f"自动形成图表: {status}")
+        if self.paper_figures_toggle_btn:
+            status = "ON" if self.enable_paper_figures_var.get() else "OFF"
+            self.paper_figures_toggle_btn.configure(text=f"自动引用图片: {status}")
+
     def _refresh_deepseek_toggle_button(self) -> None:
         if not self.deepseek_toggle_btn:
             return
@@ -317,6 +347,16 @@ class AcademicGOUGUI:
             text=f"DeepSeek思考模式关闭: {status}",
             state=(tk.NORMAL if provider == "deepseek" else tk.DISABLED),
         )
+
+    def _refresh_figure_options_visibility(self) -> None:
+        widgets = getattr(self, "figure_option_widgets", [])
+        if not widgets:
+            return
+        for widget in widgets:
+            if self.enable_paper_figures_var.get():
+                widget.grid()
+            else:
+                widget.grid_remove()
 
     def _remember_current_provider_key(self) -> None:
         provider = (self._active_provider or self.provider_var.get().strip() or "deepseek").strip()
@@ -525,6 +565,8 @@ class AcademicGOUGUI:
             self.enable_concurrency_var.set(bool(data.get("enable_concurrency", self.enable_concurrency_var.get())))
             self.search_concurrency_var.set(str(data.get("search_concurrency", self.search_concurrency_var.get())))
             self.generation_concurrency_var.set(str(data.get("generation_concurrency", self.generation_concurrency_var.get())))
+            self.enable_auto_charts_var.set(bool(data.get("enable_auto_charts", self.enable_auto_charts_var.get())))
+            self.enable_paper_figures_var.set(bool(data.get("enable_paper_figures", self.enable_paper_figures_var.get())))
             self.max_figure_pdfs_var.set(str(data.get("max_figure_pdfs", self.max_figure_pdfs_var.get())))
             self.max_figures_per_pdf_var.set(str(data.get("max_figures_per_pdf", self.max_figures_per_pdf_var.get())))
             self.max_inserted_figures_var.set(str(data.get("max_inserted_figures", self.max_inserted_figures_var.get())))
@@ -564,6 +606,8 @@ class AcademicGOUGUI:
             "enable_concurrency": bool(self.enable_concurrency_var.get()),
             "search_concurrency": self.search_concurrency_var.get().strip(),
             "generation_concurrency": self.generation_concurrency_var.get().strip(),
+            "enable_auto_charts": bool(self.enable_auto_charts_var.get()),
+            "enable_paper_figures": bool(self.enable_paper_figures_var.get()),
             "max_figure_pdfs": self.max_figure_pdfs_var.get().strip(),
             "max_figures_per_pdf": self.max_figures_per_pdf_var.get().strip(),
             "max_inserted_figures": self.max_inserted_figures_var.get().strip(),
@@ -672,9 +716,15 @@ class AcademicGOUGUI:
                 enable_concurrency = bool(self.enable_concurrency_var.get())
                 search_conc = int(self.search_concurrency_var.get().strip() or "5")
                 gen_conc = int(self.generation_concurrency_var.get().strip() or "5")
-                max_figure_pdfs = self._parse_limit_value(self.max_figure_pdfs_var.get(), "PDF下载数")
-                max_figures_per_pdf = self._parse_limit_value(self.max_figures_per_pdf_var.get(), "单PDF图数")
-                max_inserted_figures = self._parse_limit_value(self.max_inserted_figures_var.get(), "插入图数")
+                enable_paper_figures = bool(self.enable_paper_figures_var.get())
+                if enable_paper_figures:
+                    max_figure_pdfs = self._parse_limit_value(self.max_figure_pdfs_var.get(), "PDF下载数")
+                    max_figures_per_pdf = self._parse_limit_value(self.max_figures_per_pdf_var.get(), "单PDF图数")
+                    max_inserted_figures = self._parse_limit_value(self.max_inserted_figures_var.get(), "插入图数")
+                else:
+                    max_figure_pdfs = 0
+                    max_figures_per_pdf = 0
+                    max_inserted_figures = 0
                 workflow = AcademicGOUWorkflow(
                     language=self.lang_var.get().strip(),
                     output_dir=Path(self.output_dir_var.get().strip()),
@@ -686,6 +736,8 @@ class AcademicGOUGUI:
                     max_figure_pdfs=max_figure_pdfs,
                     max_figures_per_pdf=max_figures_per_pdf,
                     max_inserted_paper_figures=max_inserted_figures,
+                    enable_auto_charts=bool(self.enable_auto_charts_var.get()),
+                    enable_paper_figures=enable_paper_figures,
                     minimal_test_mode=bool(self.minimal_test_mode_var.get()),
                 )
                 overrides = {

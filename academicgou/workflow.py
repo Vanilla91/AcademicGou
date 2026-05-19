@@ -56,6 +56,8 @@ class AcademicGOUWorkflow:
         max_figure_pdfs: Optional[int] = None,
         max_figures_per_pdf: Optional[int] = None,
         max_inserted_paper_figures: Optional[int] = None,
+        enable_auto_charts: bool = True,
+        enable_paper_figures: bool = True,
         minimal_test_mode: bool = False,
     ):
         self.language = language
@@ -69,6 +71,8 @@ class AcademicGOUWorkflow:
         self.max_figure_pdfs = max_figure_pdfs
         self.max_figures_per_pdf = max_figures_per_pdf
         self.max_inserted_paper_figures = max_inserted_paper_figures
+        self.enable_auto_charts = bool(enable_auto_charts)
+        self.enable_paper_figures = bool(enable_paper_figures)
         self.phase_temperatures = {
             "translate": 0.1,
             "search_query": 0.2,
@@ -284,7 +288,8 @@ class AcademicGOUWorkflow:
         doc.add_heading("参考文献", level=1)
         for line in reference_lines:
             doc.add_paragraph(line)
-        self._add_visualization_section(doc, verified_refs)
+        if self.enable_auto_charts:
+            self._add_visualization_section(doc, verified_refs)
         self._apply_docx_format(doc, state.format_spec)
 
         state.report_draft = "\n\n".join(f"{heading}\n{text}" for heading, _, text in sections)
@@ -642,7 +647,8 @@ class AcademicGOUWorkflow:
         doc.add_heading("参考文献", level=1)
         for line in reference_lines:
             doc.add_paragraph(line)
-        self._add_visualization_section(doc, verified_refs)
+        if self.enable_auto_charts:
+            self._add_visualization_section(doc, verified_refs)
 
         self._apply_docx_format(doc, state.format_spec)
         filename = self._build_report_filename(state.user_topic, report_name)
@@ -711,7 +717,8 @@ class AcademicGOUWorkflow:
         reference_block: str,
     ) -> str:
         refs_for_prompt = "\n".join(
-            f"[{i}] {r['title']} ({r['year']}) | {r['authors']} | DOI: {r['doi'] or 'N/A'} | URL: {r['url']}"
+            f"[{int(r.get('ref_index') or i)}] {r['title']} ({r['year']}) | {r['authors']} | "
+            f"DOI: {r['doi'] or 'N/A'} | URL: {r['url']}"
             for i, r in enumerate(section_refs, 1)
         )
         section_prompt = state.prompt_overrides.get("report_prompt") or (
@@ -720,7 +727,8 @@ class AcademicGOUWorkflow:
             f"Output language: {self.language}. Minimum length: {min_section_chars} Chinese characters (or equivalent depth).\n"
             f"Only write the content for this heading; do NOT write other headings.\n"
             f"Do NOT repeat the heading text itself in the body.\n"
-            f"Use in-text numeric citations like [1], [2] from the provided references only.\n"
+            f"Use ONLY the global numeric citation IDs shown in Section references, such as [12] or [12, 15]. "
+            f"Do not renumber references locally from 1.\n"
             f"Do NOT output markdown bullets or ** markers.\n\n"
             f"Topic: {state.user_topic}\n"
             f"Abstract:\n{state.abstract_draft}\n\n"
@@ -897,6 +905,8 @@ class AcademicGOUWorkflow:
 
         Returns the number of charts/tables inserted.
         """
+        if not getattr(self, "enable_auto_charts", True):
+            return 0
         if not section_text or len(section_text) < 100:
             return 0
 
@@ -993,6 +1003,9 @@ class AcademicGOUWorkflow:
     ) -> FigureRegistry:
         """Download open PDFs and extract traceable figures without blocking report generation."""
         registry = FigureRegistry()
+        if not getattr(self, "enable_paper_figures", True):
+            self._emit("[PaperFigures] Disabled by UI option", log_callback)
+            return registry
         enabled = os.getenv("ACADEMICGOU_ENABLE_PAPER_FIGURES", "true").lower() not in {"0", "false", "no"}
         if not enabled:
             self._emit("[PaperFigures] Disabled by ACADEMICGOU_ENABLE_PAPER_FIGURES", log_callback)
@@ -1012,9 +1025,13 @@ class AcademicGOUWorkflow:
         }
 
         processed = 0
+        attempted = 0
+        max_attempts = None if max_pdfs is None else max(max_pdfs * 4, max_pdfs)
         seen = set()
         for paper in mainstream + focus:
             if max_pdfs is not None and processed >= max_pdfs:
+                break
+            if max_attempts is not None and attempted >= max_attempts:
                 break
             key = (paper.doi or paper.title).strip().lower()
             if not key or key in seen:
@@ -1023,12 +1040,15 @@ class AcademicGOUWorkflow:
             source_ref_index = ref_index_by_key.get(key, 0)
             if not source_ref_index:
                 continue
-            if topic_context and not self._paper_relevant_to_project(paper, topic_context):
-                self._emit(f"[PaperFigures] Skipped reference [{source_ref_index}] by project relevance filter", log_callback)
-                continue
             try:
+                attempted += 1
+                self._emit(
+                    f"[PaperFigures] Trying open PDF for reference [{source_ref_index}]: {paper.title[:100]}",
+                    log_callback,
+                )
                 pdf_path = download_open_pdf(paper, pdf_dir)
                 if not pdf_path:
+                    self._emit(f"[PaperFigures] No downloadable open PDF for reference [{source_ref_index}]", log_callback)
                     continue
                 processed += 1
                 assets = extract_figures_from_pdf(
@@ -1042,6 +1062,13 @@ class AcademicGOUWorkflow:
                     asset for asset in assets
                     if figure_asset_is_relevant(asset, topic_context)
                 ]
+                if not relevant_assets and assets:
+                    relevant_assets = assets[:1]
+                    self._emit(
+                        f"[PaperFigures] Relevance filter found no exact match for reference "
+                        f"[{source_ref_index}]; keeping 1 traceable figure candidate",
+                        log_callback,
+                    )
                 registry.extend(relevant_assets)
                 skipped = len(assets) - len(relevant_assets)
                 suffix = f", skipped {skipped} by relevance filter" if skipped else ""
@@ -1055,7 +1082,11 @@ class AcademicGOUWorkflow:
 
         registry_path = project_dir / "figure_registry.json"
         registry.save(registry_path)
-        self._emit(f"[PaperFigures] Registry saved: {registry_path} ({len(registry.assets)} figures)", log_callback)
+        self._emit(
+            f"[PaperFigures] Registry saved: {registry_path} "
+            f"({len(registry.assets)} figures; attempted {attempted} references, downloaded {processed} PDFs)",
+            log_callback,
+        )
         return registry
 
     def _paper_relevant_to_project(self, paper: Paper, topic_context: str) -> bool:
@@ -1085,7 +1116,9 @@ class AcademicGOUWorkflow:
         figure_assets: List[FigureAsset],
         inserted_figure_ids: Optional[set[str]] = None,
     ) -> int:
-        """Insert at most one traceable paper figure for a section."""
+        """Insert traceable paper figures for a section."""
+        if not getattr(self, "enable_paper_figures", True):
+            return 0
         if not figure_assets:
             return 0
         inserted_figure_ids = inserted_figure_ids if inserted_figure_ids is not None else set()
@@ -1097,12 +1130,13 @@ class AcademicGOUWorkflow:
             return 0
         ref_indexes = [int(r.get("ref_index") or 0) for r in section_refs]
         ref_indexes.extend(self._extract_ref_indexes_from_text(section_text))
+        per_section_limit = 2 if remaining_slots is None else min(2, remaining_slots)
         selected = select_figures_for_section(
             section_title=section_title,
             section_text=section_text,
             section_ref_indexes=ref_indexes,
             assets=available_assets,
-            max_figures=1 if remaining_slots is None else min(1, remaining_slots),
+            max_figures=per_section_limit,
         )
         inserted = 0
         for asset in selected:
@@ -1137,6 +1171,8 @@ class AcademicGOUWorkflow:
     ) -> Optional[int]:
         if value is not None:
             return None if value < 0 else max(min_value, int(value))
+        if env_name not in os.environ:
+            return None
         raw = os.getenv(env_name, str(default)).strip().lower()
         if raw in {"x", "all", "none", "unlimited", "无限", "不限"}:
             return None
@@ -1252,11 +1288,12 @@ class AcademicGOUWorkflow:
         return cleaned.strip()
 
     def _add_text_with_superscript_citations(self, doc: Document, text: str) -> None:
+        citation_pattern = re.compile(r"(\[(?:\d+\s*(?:[-,，、]\s*\d+\s*)*)\])")
         for raw_para in [p for p in text.split("\n") if p.strip()]:
             para = doc.add_paragraph()
-            parts = re.split(r"(\[\d+\])", raw_para)
+            parts = citation_pattern.split(raw_para)
             for part in parts:
-                if re.fullmatch(r"\[\d+\]", part):
+                if citation_pattern.fullmatch(part):
                     run = para.add_run(part)
                     run.font.superscript = True
                 else:
@@ -1304,6 +1341,7 @@ class AcademicGOUWorkflow:
 
     def _extract_headings_with_levels(self, outline_text: str) -> List[tuple[str, int]]:
         items: List[tuple[str, int]] = []
+        seen_numeric_l1_roots: set[str] = set()
         for raw in outline_text.splitlines():
             line = raw.strip()
             if not line:
@@ -1348,11 +1386,18 @@ class AcademicGOUWorkflow:
             # Numeric outline forms: 1 / 1. / 1.1 / 1.1. / 1.1.1
             m_num = re.match(r"^(\d+(?:\.\d+){0,3})[\.、)）]?\s*(.+)$", content)
             if m_num:
-                depth = m_num.group(1).count('.') + 1
+                numeric_prefix = m_num.group(1)
+                root_num = numeric_prefix.split(".", 1)[0]
+                depth = numeric_prefix.count('.') + 1
                 # Prefer numeric depth over markdown marker depth.
                 # This keeps structures like "### 1. 引言" at Level 1
                 # instead of incorrectly promoting them to Level 3.
                 lvl = min(max(depth, 1), 3)
+                if depth == 1:
+                    seen_numeric_l1_roots.add(root_num)
+                elif root_num not in seen_numeric_l1_roots and root_num != "1":
+                    lvl = 1
+                    seen_numeric_l1_roots.add(root_num)
                 items.append((self._sanitize_heading_text(m_num.group(2).strip()), lvl))
                 continue
 
@@ -1406,7 +1451,41 @@ class AcademicGOUWorkflow:
         title_like = bool(re.search(r"(研究|报告|论文|综述|述评)[：:，,].*(现状|缺陷|技术路线|进展|展望|机制|路径)", first_title))
         if first_level == 1 and second_level == 1 and title_like:
             return heading_items[1:]
+        if first_level == 1 and second_level == 1 and self._looks_like_document_title(first_title):
+            return heading_items[1:]
         return heading_items
+
+    def _looks_like_document_title(self, title: str) -> bool:
+        cleaned = re.sub(r"\s+", "", title or "")
+        if len(cleaned) < 12:
+            return False
+        actual_section_keywords = (
+            "引言", "绪论", "背景", "方法", "结果", "讨论", "结论", "文献综述",
+            "研究方法", "实验", "分析", "建议", "摘要",
+        )
+        if any(cleaned == kw or cleaned.startswith(kw) for kw in actual_section_keywords):
+            return False
+        actual_title_keywords = (
+            "研究", "报告", "论文", "综述", "述评", "现状", "缺陷", "技术路线",
+            "进展", "展望", "机制", "路径", "优化", "设计", "应用",
+        )
+        actual_hits = sum(1 for kw in actual_title_keywords if kw in cleaned)
+        actual_punctuation_like = bool(re.search(r"[：:、，,；;]|与|及|和|—|-", cleaned))
+        if actual_hits >= 2 or (actual_hits >= 1 and actual_punctuation_like):
+            return True
+        title_keywords = (
+            "研究", "报告", "论文", "综述", "述评", "现状", "缺陷", "技术路线",
+            "进展", "展望", "机制", "路径", "优化", "设计", "应用",
+        )
+        section_keywords = (
+            "引言", "绪论", "背景", "方法", "结果", "讨论", "结论", "文献综述",
+            "研究方法", "实验", "分析", "建议", "摘要",
+        )
+        if any(cleaned == kw or cleaned.startswith(kw) for kw in section_keywords):
+            return False
+        keyword_hits = sum(1 for kw in title_keywords if kw in cleaned)
+        punctuation_like = bool(re.search(r"[：:、，,；;]|与|及|和", cleaned))
+        return keyword_hits >= 2 or (keyword_hits >= 1 and punctuation_like)
 
     def _apply_depth_limits(
         self,
@@ -1423,6 +1502,10 @@ class AcademicGOUWorkflow:
         max_total = int(depth_cfg.get("max_total_headings", len(heading_items)))
         max_l2 = int(depth_cfg.get("max_level2_per_l1", 99))
         max_l3 = int(depth_cfg.get("max_level3_per_l2", 99))
+        parsed_l1_count = sum(1 for _, lvl in heading_items if lvl == 1)
+        if parsed_l1_count <= 1:
+            max_l2 = max(max_l2, max_total)
+            max_l3 = max(max_l3, max_total)
 
         limited: List[tuple[str, int]] = []
         current_l1 = ""

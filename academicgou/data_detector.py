@@ -50,6 +50,16 @@ class TableData:
     rows: List[List[str]] = field(default_factory=list)
 
 
+@dataclass
+class StructuredDataSpec:
+    """Normalized object-metric-value data used as the only source for charts."""
+
+    dimension_name: str
+    metric_name: str
+    unit: str = ""
+    rows: List[Tuple[str, float, str]] = field(default_factory=list)
+
+
 # ── Chinese comparison cue patterns ──────────────────────────────
 
 TREND_KEYWORDS = [
@@ -95,7 +105,33 @@ NUMBER_PATTERN = re.compile(
 
 PERCENT_PATTERN = re.compile(r"(\d+(?:\.\d+)?)\s*[%％]")
 
+ACTUAL_CHINESE_METRIC_KEYWORDS: List[Tuple[str, str]] = [
+    ("热膨胀系数", "热膨胀系数"),
+    ("线膨胀系数", "热膨胀系数"),
+    ("CTE", "热膨胀系数"),
+    ("玻璃化转变温度", "玻璃化转变温度"),
+    ("Tg", "玻璃化转变温度"),
+    ("体积电阻率", "体积电阻率"),
+    ("击穿场强", "击穿强度"),
+    ("击穿强度", "击穿强度"),
+    ("导热系数", "导热系数"),
+    ("介质损耗", "介质损耗"),
+    ("介电常数", "介电常数"),
+    ("电阻率", "电阻率"),
+    ("导热", "导热系数"),
+    ("击穿", "击穿强度"),
+    ("介电", "介电性能"),
+    ("损耗", "介质损耗"),
+    ("温度", "温度"),
+    ("寿命", "寿命"),
+    ("效率", "效率"),
+    ("占比", "占比"),
+]
+
 METRIC_KEYWORDS: List[Tuple[str, str]] = [
+    ("CTE", "热膨胀系数"),
+    ("cte", "热膨胀系数"),
+    ("热膨胀系数", "热膨胀系数"),
     ("玻璃化转变温度", "玻璃化转变温度"),
     ("热膨胀系数", "热膨胀系数"),
     ("体积电阻率", "体积电阻率"),
@@ -412,7 +448,13 @@ def _extract_table_from_text(text: str) -> Optional[TableData]:
 
 def _build_chart_data(text: str, comp_type: ComparisonType, title: str) -> Optional[ChartData]:
     """Build structured chart data from detected comparison text."""
-    categories, values, unit, selected_metric = _extract_chart_points(text, include_metric=True)
+    spec = _build_structured_data_spec(text, comp_type)
+    if not spec:
+        return None
+    categories = [row[0] for row in spec.rows]
+    values = [row[1] for row in spec.rows]
+    unit = spec.unit
+    selected_metric = spec.metric_name
     if len(categories) < 2 or len(values) < 2:
         return None
     if comp_type == ComparisonType.PROPORTION and not _looks_like_part_whole_distribution(text, values, unit):
@@ -420,8 +462,9 @@ def _build_chart_data(text: str, comp_type: ComparisonType, title: str) -> Optio
     if selected_metric and not title.startswith(selected_metric):
         title = f"{selected_metric}{_comparison_type_label(comp_type)}"
     ctype = _choose_chart_type(comp_type, values)
-    x_label, y_label = _infer_axis_labels(text, comp_type, categories, unit, selected_metric)
-    series = [SeriesData(name=_infer_series_name(text, title, comp_type, unit, selected_metric), values=values)]
+    x_label = spec.dimension_name or _infer_axis_labels(text, comp_type, categories, unit, selected_metric)[0]
+    y_label = f"{selected_metric}({unit})" if unit and selected_metric else (selected_metric or _infer_axis_labels(text, comp_type, categories, unit, selected_metric)[1])
+    series = [SeriesData(name=y_label, values=values)]
     if comp_type == ComparisonType.TREND and len(values) >= 3:
         change_rates = _derive_change_rate(values)
         if change_rates and any(abs(v) > 0.01 for v in change_rates):
@@ -437,7 +480,115 @@ def _build_chart_data(text: str, comp_type: ComparisonType, title: str) -> Optio
     )
 
 
+def _build_structured_data_spec(text: str, comp_type: ComparisonType) -> Optional[StructuredDataSpec]:
+    """Normalize free-text extraction into object-metric-value rows before charting."""
+    categories, values, unit, selected_metric = _extract_chart_points(text, include_metric=True)
+    if len(categories) < 2 or len(values) < 2:
+        return None
+
+    rows: List[Tuple[str, float, str]] = []
+    seen: set[str] = set()
+    for raw_category, value in zip(categories, values):
+        category = _normalize_chart_dimension_value(str(raw_category), selected_metric, text)
+        if not category or category in seen:
+            continue
+        seen.add(category)
+        rows.append((category, value, unit))
+        if len(rows) >= 12:
+            break
+
+    if len(rows) < 2:
+        return None
+
+    dimension_name = _infer_dimension_name(comp_type, [row[0] for row in rows], text)
+    metric_name = selected_metric or _metric_name_from_text(text) or "指标值"
+    return StructuredDataSpec(
+        dimension_name=dimension_name,
+        metric_name=metric_name,
+        unit=unit,
+        rows=rows,
+    )
+
+
+def _normalize_chart_dimension_value(label: str, metric: str, source_text: str = "") -> str:
+    """Clean and validate chart x-axis category values."""
+    cleaned = re.sub(r"\s+", "", label or "")
+    cleaned = cleaned.strip(" ，。、；;：:()（）[]【】")
+    if not cleaned:
+        return ""
+
+    if re.fullmatch(r"(?:19|20)\d{2}", cleaned):
+        return cleaned
+
+    if metric:
+        cleaned = _category_from_metric_label(cleaned, metric) or cleaned
+    cleaned = _strip_metric_noise_from_category(cleaned)
+    for key, name in ACTUAL_CHINESE_METRIC_KEYWORDS + METRIC_KEYWORDS:
+        if key and key in cleaned:
+            cleaned = cleaned.replace(key, "")
+        if name and name in cleaned:
+            cleaned = cleaned.replace(name, "")
+
+    cleaned = re.split(r"[，。、；;：:]", cleaned)[-1]
+    cleaned = re.sub(r"^(而|其中|具体|通常|一般|同时|此外|相较于|相比于|与|在|当|由|对)", "", cleaned)
+    cleaned = re.sub(r"(的|分别|其中|相比|相比于|相较于|通常|一般|可|能够|指标|数值|水平)$", "", cleaned)
+    cleaned = cleaned.strip(" ，。、；;：:()（）[]【】")
+
+    if cleaned in {"前者", "后者", "该体系", "对照组", "实验组", "改性体系", "未改性体系"}:
+        return cleaned
+    if re.fullmatch(r"[A-Za-z][A-Za-z0-9_\-/]{1,18}", cleaned):
+        return cleaned
+    if re.fullmatch(r"[\u4e00-\u9fffA-Za-z0-9_\-/（）()]{2,18}", cleaned) and not _looks_like_sentence_fragment(cleaned):
+        return cleaned
+
+    compact_source = re.sub(r"\s+", "", source_text or "")
+    if cleaned and cleaned in compact_source and len(cleaned) <= 24 and not _looks_like_sentence_fragment(cleaned):
+        return cleaned
+    return ""
+
+
+def _looks_like_sentence_fragment(label: str) -> bool:
+    if not label:
+        return True
+    if len(label) > 18:
+        return True
+    bad_terms = (
+        "达到", "高达", "超过", "提升", "提高", "降低", "下降", "增加", "减少", "表现",
+        "形成", "产生", "揭示", "分析", "讨论", "说明", "显示", "通常为", "约为",
+        "可达", "仅为", "分别为", "转化为", "来源于", "源于", "需在", "保持",
+        "compared", "increase", "decrease", "reached", "showed",
+    )
+    lowered = label.lower()
+    if any(term.lower() in lowered for term in bad_terms):
+        return True
+    if re.search(r"(为|达|占|是|高|低|大|小|强|弱)$", label):
+        return True
+    if re.fullmatch(r"(通过|利用|基于|由于|因此|同时|此外|例如|其中|采样|数据点|观测值|样本|指标值|数值)", label):
+        return True
+    return False
+
+
+def _infer_dimension_name(comp_type: ComparisonType, categories: List[str], text: str) -> str:
+    if categories and all(re.fullmatch(r"(?:19|20)\d{2}", c) for c in categories):
+        return "年份"
+    if any(token in text for token in ("材料", "树脂", "复合", "体系", "陶瓷", "环氧", "硅橡胶")):
+        return "材料/体系"
+    if any(token in text for token in ("温度", "频率", "电压", "场强", "压力", "时间", "阶段", "工况", "条件")):
+        return "条件"
+    if comp_type == ComparisonType.PROPORTION:
+        return "类别"
+    if comp_type == ComparisonType.RANKING:
+        return "对象/方案"
+    return "比较对象"
+
+
 def _extract_chart_points(text: str, include_metric: bool = False):
+    actual_points = _extract_actual_chinese_chart_points(text)
+    if actual_points:
+        categories, values, unit, selected_metric = actual_points
+        result = (categories, values, unit, selected_metric)
+        return result if include_metric else result[:3]
+
     categories: List[str] = []
     values: List[float] = []
     units: List[str] = []
@@ -505,6 +656,86 @@ def _extract_chart_points(text: str, include_metric: bool = False):
     return result if include_metric else result[:3]
 
 
+def _extract_actual_chinese_chart_points(text: str) -> Optional[Tuple[List[str], List[float], str, str]]:
+    """Extract stable object-metric-value triples from normal Chinese prose."""
+    if not text:
+        return None
+
+    grouped: Dict[str, List[Tuple[str, float, str]]] = {}
+    for metric_key, metric_name in ACTUAL_CHINESE_METRIC_KEYWORDS:
+        if metric_key not in text:
+            continue
+        for sentence in re.split(r"[。；;\n]", text):
+            if metric_key not in sentence:
+                continue
+            if len(metric_key) <= 2 and any(
+                longer_key != metric_key and len(longer_key) > len(metric_key) and longer_key in sentence
+                for longer_key, _ in ACTUAL_CHINESE_METRIC_KEYWORDS
+            ):
+                continue
+            sentence_points: List[Tuple[str, float, str]] = []
+            explicit = re.finditer(
+                rf"([\u4e00-\u9fffA-Za-z0-9/()（）\-]{{1,24}}?)(?:的)?{re.escape(metric_key)}"
+                rf"[^0-9]{{0,16}}(\d+(?:\.\d+)?)\s*([%℃°CA-Za-zΩ·/.\-]*)",
+                sentence,
+            )
+            for match in explicit:
+                label = _clean_actual_category_label(match.group(1))
+                if label:
+                    sentence_points.append((label, _safe_float(match.group(2)), match.group(3)))
+
+            if len(sentence_points) == 1:
+                tail_points = re.finditer(
+                    r"(前者|后者|另一体系|其他体系|该体系|对照组|实验组|改性体系|未改性体系)"
+                    r"[^0-9，。；;]{0,18}(\d+(?:\.\d+)?)\s*([%℃°CA-Za-zΩ·/.\-]*)",
+                    sentence,
+                )
+                existing = {label for label, _, _ in sentence_points}
+                for match in tail_points:
+                    label = _clean_actual_category_label(match.group(1))
+                    if label and label not in existing:
+                        sentence_points.append((label, _safe_float(match.group(2)), match.group(3)))
+                        existing.add(label)
+
+            if len(sentence_points) >= 2:
+                grouped.setdefault(metric_name, []).extend(sentence_points)
+
+    metric, points = _select_metric_group(grouped)
+    if len(points) < 2:
+        return None
+    deduped: List[Tuple[str, float, str]] = []
+    seen_labels: set[str] = set()
+    for label, value, unit in points:
+        if label in seen_labels:
+            continue
+        seen_labels.add(label)
+        deduped.append((label, value, unit))
+        if len(deduped) >= 12:
+            break
+    if len(deduped) < 2:
+        return None
+    categories = [label for label, _, _ in deduped]
+    values = [value for _, value, _ in deduped]
+    units = [unit for _, _, unit in deduped if unit]
+    return categories, values, _pick_unit(units), metric
+
+
+def _clean_actual_category_label(label: str) -> str:
+    cleaned = re.sub(r"\s+", "", label or "")
+    cleaned = re.sub(r"^(而|其中|具体|通常|一般|另外|同时|相较于|与|在)", "", cleaned)
+    for metric_key, _ in ACTUAL_CHINESE_METRIC_KEYWORDS:
+        cleaned = cleaned.replace(metric_key, "")
+    cleaned = cleaned.replace("玻璃化转变", "")
+    cleaned = cleaned.strip("，,；;：:。的")
+    cleaned = re.sub(r"^(前述|上述|该|其)$", "", cleaned)
+    if cleaned in {"而", "其中", "具体", "通常", "一般"}:
+        return ""
+    if len(cleaned) > 18:
+        cleaned = re.split(r"[，,；;：:]", cleaned)[-1]
+        cleaned = cleaned[-18:]
+    return cleaned if len(cleaned) >= 2 else ""
+
+
 def _clean_category_label(label: str) -> str:
     label = re.sub(r"^[，。、；;：:\s]+", "", label.strip())
     label = re.sub(r"^(而|上述)", "", label).strip()
@@ -544,6 +775,10 @@ def _comparison_type_label(comp_type: ComparisonType) -> str:
 
 
 def _metric_name_from_text(text: str) -> str:
+    actual_matches = [(text.find(key), len(key), name) for key, name in ACTUAL_CHINESE_METRIC_KEYWORDS if key in text]
+    if actual_matches:
+        _, _, name = min(actual_matches, key=lambda item: (item[0], -item[1]))
+        return name
     matches = [(text.find(key), len(key), name) for key, name in METRIC_KEYWORDS if key in text]
     if not matches:
         return ""
@@ -554,19 +789,44 @@ def _metric_name_from_text(text: str) -> str:
 def _category_from_metric_label(label: str, metric: str) -> str:
     raw = label.strip()
     if metric:
-        metric_keys = [key for key, name in METRIC_KEYWORDS if name == metric and key in raw]
+        metric_keys = [
+            key for key, name in (ACTUAL_CHINESE_METRIC_KEYWORDS + METRIC_KEYWORDS)
+            if name == metric and key in raw
+        ]
         metric_key = max(metric_keys, key=len) if metric_keys else metric
         before = raw.split(metric_key, 1)[0] if metric_key in raw else raw
         category = before or raw.replace(metric_key, "")
     else:
         category = raw
     category = re.split(r"[，。、；;：:]", category)[-1]
+    category = _strip_metric_noise_from_category(category)
+    category = re.sub(r"的$", "", category).strip()
+    if re.fullmatch(r"[\u4e00-\u9fff]", category):
+        return category
     category = re.sub(r"(的)?(?:常可|通常|一般|约|仅|可达|超过|达到|表现为)$", "", category)
     category = re.sub(r"(的)?(?:系数|强度|温度|电阻率|性能)$", "", category)
     category = _clean_category_label(category)
     if category in {"前者", "后者"}:
         return category
     return category
+
+
+def _strip_metric_noise_from_category(category: str) -> str:
+    """Remove metric words and predicate fragments that make chart x labels unreadable."""
+    cleaned = (category or "").strip()
+    cleaned = re.sub(
+        r"(?:的)?(?:CTE|cte|热膨胀系数|介质损耗|介电常数|导热系数|体积电阻率|击穿强度|玻璃化转变温度)"
+        r"(?:则(?:更)?高|则(?:更)?低|较高|较低|偏高|偏低|仅为|为|约为|可达|达到|通常|一般|左右|以上|以下)?$",
+        "",
+        cleaned,
+    )
+    cleaned = re.sub(
+        r"(?:则(?:更)?高|则(?:更)?低|较高|较低|偏高|偏低|仅为|为|约为|可达|达到|通常|一般).*$",
+        "",
+        cleaned,
+    )
+    cleaned = re.sub(r"(?:的|之)?(?:指标|数值|水平|方案|对象)$", "", cleaned)
+    return cleaned.strip(" ，,、；;：:。")
 
 
 def _select_metric_group(grouped_points: Dict[str, List[Tuple[str, float, str]]]) -> Tuple[str, List[Tuple[str, float, str]]]:

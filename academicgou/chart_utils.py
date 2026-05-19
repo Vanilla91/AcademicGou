@@ -3,6 +3,7 @@ from __future__ import annotations
 import io
 import os
 import tempfile
+import textwrap
 from pathlib import Path
 from typing import List, Dict, Optional, Tuple
 import logging
@@ -13,10 +14,12 @@ try:
     import matplotlib.pyplot as plt
     import matplotlib.font_manager as fm
     from matplotlib import rcParams
+    from matplotlib.ticker import MaxNLocator
 except Exception as _exc:
     plt = None  # type: ignore
     fm = None  # type: ignore
     rcParams = None  # type: ignore
+    MaxNLocator = None  # type: ignore
     import logging
     logging.getLogger(__name__).warning(f"matplotlib init failed, charts disabled: {_exc}")
 from docx import Document
@@ -30,6 +33,16 @@ from .data_detector import (
 )
 
 logger = logging.getLogger(__name__)
+
+_DOC_FIGURE_COUNTER_ATTR = "_academicgou_figure_counter"
+_DOC_TABLE_COUNTER_ATTR = "_academicgou_table_counter"
+
+
+def _next_doc_counter(doc: Document, kind: str) -> int:
+    attr = _DOC_FIGURE_COUNTER_ATTR if kind == "figure" else _DOC_TABLE_COUNTER_ATTR
+    value = int(getattr(doc, attr, 0)) + 1
+    setattr(doc, attr, value)
+    return value
 
 # ── Chinese font setup (lazy, with fallback) ─────────────────────
 
@@ -80,13 +93,15 @@ def _ensure_chinese_font():
 # ── Color palettes ─────────────────────────────────────────────────
 
 COLOR_PALETTE = [
-    "#3B82F6", "#EF4444", "#10B981", "#F59E0B", "#8B5CF6",
-    "#EC4899", "#06B6D4", "#F97316", "#6366F1", "#14B8A6",
-    "#E11D48", "#7C3AED", "#0891B2", "#D97706", "#059669",
+    "#0072B2", "#D55E00", "#009E73", "#CC79A7", "#E69F00",
+    "#56B4E9", "#332288", "#88CCEE", "#117733", "#882255",
 ]
 
-CHART_DPI = 150
-CHART_FIGSIZE = (7, 4.2)
+CHART_DPI = 300
+CHART_FIGSIZE = (6.6, 3.8)
+ACADEMIC_AXIS_COLOR = "#222222"
+ACADEMIC_GRID_COLOR = "#D8DEE9"
+ACADEMIC_TEXT_COLOR = "#222222"
 
 
 def generate_chart_image(chart_data: ChartData, output_dir: Path) -> Optional[str]:
@@ -95,16 +110,17 @@ def generate_chart_image(chart_data: ChartData, output_dir: Path) -> Optional[st
         logger.warning("matplotlib unavailable; skipping chart generation")
         return None
     _ensure_chinese_font()  # lazy init before first chart render
+    _configure_academic_plot_style()
     if not chart_data or not chart_data.categories or not chart_data.series:
         return None
 
     try:
         plt.close("all")
-        fig, ax = plt.subplots(figsize=CHART_FIGSIZE, dpi=CHART_DPI)
+        fig, ax = plt.subplots(figsize=_figure_size_for_chart(chart_data), dpi=CHART_DPI)
 
         ctype = chart_data.chart_type
         categories = chart_data.categories
-        colors = COLOR_PALETTE[:len(categories)]
+        colors = _palette(max(len(categories), len(chart_data.series), 3))
 
         if ctype == "bar":
             _draw_bar_chart(ax, chart_data, colors)
@@ -119,11 +135,13 @@ def generate_chart_image(chart_data: ChartData, output_dir: Path) -> Optional[st
         else:
             _draw_bar_chart(ax, chart_data, colors)
 
-        ax.set_title(chart_data.title, fontsize=13, fontweight="bold", pad=12)
+        ax.set_title(chart_data.title, fontsize=10.5, fontweight="semibold", pad=10, color=ACADEMIC_TEXT_COLOR)
         if ctype != "pie" and chart_data.x_label:
-            ax.set_xlabel(chart_data.x_label, fontsize=10)
+            ax.set_xlabel(chart_data.x_label, fontsize=8.8, labelpad=6, color=ACADEMIC_TEXT_COLOR)
         if ctype != "pie" and chart_data.y_label:
-            ax.set_ylabel(chart_data.y_label, fontsize=10)
+            ax.set_ylabel(chart_data.y_label, fontsize=8.8, labelpad=6, color=ACADEMIC_TEXT_COLOR)
+
+        _apply_academic_axes(ax, chart_data)
 
         fig.tight_layout()
 
@@ -139,6 +157,113 @@ def generate_chart_image(chart_data: ChartData, output_dir: Path) -> Optional[st
         logger.warning(f"Chart generation failed for '{chart_data.title}': {exc}")
         plt.close("all")
         return None
+
+
+def _configure_academic_plot_style() -> None:
+    """Apply a conservative journal-style matplotlib configuration."""
+    if plt is None or rcParams is None:
+        return
+    try:
+        plt.style.use("seaborn-v0_8-paper")
+    except Exception:
+        pass
+    rcParams.update(
+        {
+            "figure.facecolor": "white",
+            "axes.facecolor": "white",
+            "axes.edgecolor": ACADEMIC_AXIS_COLOR,
+            "axes.labelcolor": ACADEMIC_TEXT_COLOR,
+            "axes.linewidth": 0.8,
+            "xtick.color": ACADEMIC_TEXT_COLOR,
+            "ytick.color": ACADEMIC_TEXT_COLOR,
+            "xtick.major.width": 0.7,
+            "ytick.major.width": 0.7,
+            "xtick.major.size": 3.0,
+            "ytick.major.size": 3.0,
+            "grid.color": ACADEMIC_GRID_COLOR,
+            "grid.linewidth": 0.45,
+            "grid.alpha": 0.55,
+            "legend.frameon": False,
+            "legend.fontsize": 7.8,
+            "savefig.dpi": CHART_DPI,
+            "savefig.facecolor": "white",
+        }
+    )
+
+
+def _figure_size_for_chart(chart_data: ChartData) -> Tuple[float, float]:
+    category_count = len(chart_data.categories or [])
+    if chart_data.chart_type == "bar" and category_count >= 7:
+        return (7.2, 4.4)
+    if chart_data.chart_type == "pie":
+        return (6.5, 3.6)
+    return CHART_FIGSIZE
+
+
+def _palette(count: int) -> List[str]:
+    if count <= len(COLOR_PALETTE):
+        return COLOR_PALETTE[:count]
+    repeated: List[str] = []
+    while len(repeated) < count:
+        repeated.extend(COLOR_PALETTE)
+    return repeated[:count]
+
+
+def _apply_academic_axes(ax, chart_data: ChartData) -> None:
+    if chart_data.chart_type != "pie":
+        ax.spines["top"].set_visible(False)
+        ax.spines["right"].set_visible(False)
+        ax.spines["left"].set_linewidth(0.8)
+        ax.spines["bottom"].set_linewidth(0.8)
+        ax.tick_params(axis="both", labelsize=8.0, width=0.7)
+        ax.yaxis.grid(True, linestyle="-", linewidth=0.45, alpha=0.55)
+        ax.xaxis.grid(False)
+        if MaxNLocator is not None:
+            ax.yaxis.set_major_locator(MaxNLocator(nbins=5, prune=None))
+        _expand_y_limits(ax)
+    handles, labels = ax.get_legend_handles_labels()
+    labels = [label for label in labels if label and not label.startswith("_")]
+    if handles and labels:
+        ax.legend(loc="best", frameon=False, fontsize=7.8, handlelength=1.4, borderaxespad=0.4)
+
+
+def _expand_y_limits(ax) -> None:
+    ymin, ymax = ax.get_ylim()
+    if ymax <= ymin:
+        return
+    padding = (ymax - ymin) * 0.08
+    if ymin >= 0:
+        ax.set_ylim(0, ymax + padding)
+    else:
+        ax.set_ylim(ymin - padding, ymax + padding)
+
+
+def _wrap_tick_label(label: str, width: int = 8) -> str:
+    text = str(label).strip()
+    if not text:
+        return ""
+    if len(text) <= width:
+        return text
+    if re.search(r"\s", text):
+        return "\n".join(textwrap.wrap(text, width=width, break_long_words=False))
+    return "\n".join(text[i:i + width] for i in range(0, len(text), width))
+
+
+def _format_value(value: float) -> str:
+    abs_value = abs(value)
+    if abs_value >= 1000:
+        return f"{value:.0f}"
+    if abs_value >= 100:
+        return f"{value:.1f}".rstrip("0").rstrip(".")
+    if abs_value >= 10:
+        return f"{value:.2f}".rstrip("0").rstrip(".")
+    return f"{value:.3g}"
+
+
+def _set_category_ticks(ax, categories: List[str], rotation: int = 0) -> None:
+    ax.set_xticks(range(len(categories)))
+    wrapped = [_wrap_tick_label(category) for category in categories]
+    ax.set_xticklabels(wrapped, rotation=rotation, ha="right" if rotation else "center", fontsize=8.0)
 
 
 def _draw_bar_chart(ax, chart_data: ChartData, colors: List[str]):
@@ -271,7 +396,13 @@ def _draw_scatter_chart(ax, chart_data: ChartData, colors: List[str]):
 
 # ── DOCX insertion helpers ─────────────────────────────────────────
 
-def insert_chart_into_docx(doc: Document, image_path: str, title: str, width_inches: float = 5.8) -> None:
+def insert_chart_into_docx(
+    doc: Document,
+    image_path: str,
+    title: str,
+    width_inches: float = 5.8,
+    figure_number: Optional[int] = None,
+) -> None:
     """Insert a chart image into the DOCX document with a caption."""
     if not image_path or not Path(image_path).exists():
         return
@@ -279,7 +410,8 @@ def insert_chart_into_docx(doc: Document, image_path: str, title: str, width_inc
     # Caption
     caption_para = doc.add_paragraph()
     caption_para.alignment = WD_ALIGN_PARAGRAPH.CENTER
-    caption_run = caption_para.add_run(f"图：{title}")
+    number = figure_number if figure_number is not None else _next_doc_counter(doc, "figure")
+    caption_run = caption_para.add_run(f"图 {number} {title}")
     caption_run.font.size = Pt(10)
     caption_run.font.bold = True
     caption_run.font.color.rgb = RGBColor(0x33, 0x33, 0x33)
@@ -294,7 +426,11 @@ def insert_chart_into_docx(doc: Document, image_path: str, title: str, width_inc
     doc.add_paragraph()
 
 
-def insert_comparison_table(doc: Document, table_data: TableData) -> None:
+def insert_comparison_table(
+    doc: Document,
+    table_data: TableData,
+    table_number: Optional[int] = None,
+) -> None:
     """Insert a formatted comparison table into the DOCX document."""
     if not table_data or not table_data.rows:
         return
@@ -314,7 +450,8 @@ def insert_comparison_table(doc: Document, table_data: TableData) -> None:
     if table_data.title:
         title_para = doc.add_paragraph()
         title_para.alignment = WD_ALIGN_PARAGRAPH.CENTER
-        title_run = title_para.add_run(f"表：{table_data.title}")
+        number = table_number if table_number is not None else _next_doc_counter(doc, "table")
+        title_run = title_para.add_run(f"表 {number} {table_data.title}")
         title_run.font.size = Pt(10)
         title_run.font.bold = True
         title_run.font.color.rgb = RGBColor(0x33, 0x33, 0x33)

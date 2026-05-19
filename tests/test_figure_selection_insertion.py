@@ -2,6 +2,8 @@ from pathlib import Path
 
 from docx import Document
 
+from academicgou.chart_utils import insert_comparison_table
+from academicgou.data_detector import TableData
 from academicgou.figure_assets import FigureAsset
 from academicgou.figure_inserter import insert_paper_figure_into_docx
 from academicgou.figure_selector import figure_asset_is_relevant, select_figures_for_section
@@ -109,6 +111,43 @@ def test_outline_report_title_is_not_numbered_as_first_chapter():
     assert numbered[1][2] == "1.1 高频PWM激励下的局部放电行为演变与磁场效应"
 
 
+def test_chinese_document_title_does_not_shift_outline_numbering():
+    workflow = AcademicGOUWorkflow.__new__(AcademicGOUWorkflow)
+    outline = (
+        "# 固态变压器绝缘封装与材料改进研究：现状、缺陷与技术路线\n"
+        "1. 高频多应力耦合下绝缘系统的失效现状与物理机制\n"
+        "1.1 高频PWM激励下的局部放电行为演变\n"
+        "2. 封装材料与工艺优化路径\n"
+    )
+
+    headings = workflow._extract_headings_with_levels(outline)
+    numbered = workflow._number_headings(headings)
+
+    assert numbered[0][2] == "1 高频多应力耦合下绝缘系统的失效现状与物理机制"
+    assert numbered[1][2] == "1.1 高频PWM激励下的局部放电行为演变"
+    assert numbered[2][2] == "2 封装材料与工艺优化路径"
+
+
+def test_single_l1_outline_is_not_truncated_at_four_subsections():
+    workflow = AcademicGOUWorkflow.__new__(AcademicGOUWorkflow)
+    heading_items = [("研究背景与核心挑战", 1)]
+    for idx in range(1, 7):
+        heading_items.append((f"二级标题{idx}", 2))
+        heading_items.append((f"三级标题{idx}", 3))
+    depth_cfg = {
+        "max_total_headings": 60,
+        "max_level2_per_l1": 4,
+        "max_level3_per_l2": 3,
+    }
+
+    limited = workflow._apply_depth_limits(heading_items, depth_cfg)
+    numbered = workflow._number_headings(limited)
+
+    assert len(limited) == len(heading_items)
+    assert numbered[-2][2].startswith("1.6 ")
+    assert numbered[-1][2].startswith("1.6.1 ")
+
+
 def test_inserter_converts_pdf_extracted_adobe_jpeg_for_docx():
     image_path = Path("tests/paper_figures/fig_61865771d3.jpeg")
     if not image_path.exists():
@@ -124,6 +163,25 @@ def test_inserter_converts_pdf_extracted_adobe_jpeg_for_docx():
     assert any("来源：参考文献[39]" in paragraph.text for paragraph in doc.paragraphs)
 
 
+def test_docx_figures_and_tables_use_global_academic_numbering():
+    image_path = Path("examples/opendraft.png")
+    asset = _asset(39, caption="Fig. 1 Adobe JPEG fixture")
+    asset.image_path = str(image_path)
+    doc = Document()
+
+    insert_comparison_table(
+        doc,
+        TableData(title="材料性能对比", headers=["对象", "数值"], rows=[["A", "1"], ["B", "2"]]),
+    )
+    inserted = insert_paper_figure_into_docx(doc, asset)
+
+    assert inserted is True
+    texts = [paragraph.text for paragraph in doc.paragraphs]
+    assert any(text.startswith("表 1 材料性能对比") for text in texts)
+    assert any(text.startswith("图 1 Fig. 1 Adobe JPEG fixture") for text in texts)
+    assert not any(text.startswith("表：") or text.startswith("图：") for text in texts)
+
+
 def test_remaining_slots_respect_unlimited_and_zero_limits():
     workflow = AcademicGOUWorkflow.__new__(AcademicGOUWorkflow)
     workflow.max_inserted_paper_figures = None
@@ -134,6 +192,79 @@ def test_remaining_slots_respect_unlimited_and_zero_limits():
 
     workflow.max_inserted_paper_figures = 3
     assert workflow._remaining_paper_figure_slots({"a"}) == 2
+
+
+def test_unset_figure_download_limit_means_unlimited_without_env(monkeypatch):
+    workflow = AcademicGOUWorkflow.__new__(AcademicGOUWorkflow)
+    workflow.max_figure_pdfs = None
+    monkeypatch.delenv("ACADEMICGOU_MAX_FIGURE_PDFS", raising=False)
+
+    assert workflow._resolve_limit(workflow.max_figure_pdfs, "ACADEMICGOU_MAX_FIGURE_PDFS", 3) is None
+
+
+def test_section_prompt_uses_global_reference_indexes():
+    workflow = AcademicGOUWorkflow.__new__(AcademicGOUWorkflow)
+    workflow.language = "zh"
+    captured = {}
+
+    class State:
+        user_topic = "测试主题"
+        abstract_draft = "摘要"
+        prompt_overrides = {}
+
+    def fake_gen(prompt, phase="report"):
+        captured["prompt"] = prompt
+        return "正文[12, 15]"
+
+    workflow._gen = fake_gen
+    text = workflow._generate_single_section(
+        State(),
+        section_idx=1,
+        total_sections=1,
+        heading="章节",
+        level=1,
+        numbered_heading="1 章节",
+        section_refs=[
+            {
+                "ref_index": "12",
+                "title": "A",
+                "year": "2024",
+                "authors": "Author",
+                "doi": "",
+                "url": "",
+            }
+        ],
+        min_section_chars=100,
+        reference_block="",
+    )
+
+    assert "[12] A" in captured["prompt"]
+    assert "Do not renumber references locally" in captured["prompt"]
+    assert text == "正文[12, 15]"
+
+
+def test_superscript_citations_handle_lists_and_ranges():
+    workflow = AcademicGOUWorkflow.__new__(AcademicGOUWorkflow)
+    doc = Document()
+
+    workflow._add_text_with_superscript_citations(doc, "复合引用[12, 15]和范围引用[20-22]。")
+
+    superscript_texts = [run.text for p in doc.paragraphs for run in p.runs if run.font.superscript]
+    assert superscript_texts == ["[12, 15]", "[20-22]"]
+
+
+def test_actual_chinese_document_title_is_dropped_before_numbering():
+    workflow = AcademicGOUWorkflow.__new__(AcademicGOUWorkflow)
+    outline = (
+        "# 固态变压器绝缘封装材料改进研究：现状、缺陷与技术路线\n"
+        "1. 高频多应力耦合下绝缘系统的失效现状与物理机制\n"
+        "1.1 高频PWM激励下的局部放电行为演变\n"
+    )
+
+    numbered = workflow._number_headings(workflow._extract_headings_with_levels(outline))
+
+    assert numbered[0][2] == "1 高频多应力耦合下绝缘系统的失效现状与物理机制"
+    assert numbered[1][2] == "1.1 高频PWM激励下的局部放电行为演变"
 
 
 def test_minimal_test_mode_exports_docx_without_model_setup():

@@ -482,6 +482,9 @@ def _build_chart_data(text: str, comp_type: ComparisonType, title: str) -> Optio
 
 def _build_structured_data_spec(text: str, comp_type: ComparisonType) -> Optional[StructuredDataSpec]:
     """Normalize free-text extraction into object-metric-value rows before charting."""
+    normal_spec = _build_normal_chinese_structured_data_spec(text, comp_type)
+    if normal_spec:
+        return normal_spec
     categories, values, unit, selected_metric = _extract_chart_points(text, include_metric=True)
     if len(categories) < 2 or len(values) < 2:
         return None
@@ -510,6 +513,55 @@ def _build_structured_data_spec(text: str, comp_type: ComparisonType) -> Optiona
     )
 
 
+def _build_normal_chinese_structured_data_spec(text: str, comp_type: ComparisonType) -> Optional[StructuredDataSpec]:
+    """Fast path for clean Chinese object-metric-value prose."""
+    if not text:
+        return None
+    grouped: Dict[str, List[Tuple[str, float, str]]] = {}
+    for metric_key, metric_name in ACTUAL_CHINESE_METRIC_KEYWORDS:
+        if metric_key not in text:
+            continue
+        if len(metric_key) <= 2 and any(
+            longer != metric_key and len(longer) > len(metric_key) and longer in text
+            for longer, _ in ACTUAL_CHINESE_METRIC_KEYWORDS
+        ):
+            continue
+        for sentence in re.split(r"[。；;\n]", text):
+            if metric_key not in sentence:
+                continue
+            for match in re.finditer(
+                rf"([\u4e00-\u9fffA-Za-z0-9/()（）\-]{{2,24}}?)(?:的)?{re.escape(metric_key)}"
+                rf"[^0-9]{{0,18}}(\d+(?:\.\d+)?)\s*([%℃°CA-Za-zΩ·/.\-]*)",
+                sentence,
+            ):
+                label = _normalize_chart_dimension_value(match.group(1), metric_name, sentence)
+                if label:
+                    grouped.setdefault(metric_name, []).append((label, _safe_float(match.group(2)), match.group(3)))
+    metric, points = _select_metric_group(grouped)
+    if len(points) < 2:
+        return None
+    rows: List[Tuple[str, float, str]] = []
+    seen: set[str] = set()
+    units: List[str] = []
+    for label, value, unit in points:
+        if label in seen:
+            continue
+        seen.add(label)
+        rows.append((label, value, unit))
+        if unit:
+            units.append(unit)
+        if len(rows) >= 12:
+            break
+    if len(rows) < 2:
+        return None
+    return StructuredDataSpec(
+        dimension_name=_infer_dimension_name(comp_type, [row[0] for row in rows], text),
+        metric_name=metric,
+        unit=_pick_unit(units),
+        rows=rows,
+    )
+
+
 def _normalize_chart_dimension_value(label: str, metric: str, source_text: str = "") -> str:
     """Clean and validate chart x-axis category values."""
     cleaned = re.sub(r"\s+", "", label or "")
@@ -522,6 +574,7 @@ def _normalize_chart_dimension_value(label: str, metric: str, source_text: str =
 
     if metric:
         cleaned = _category_from_metric_label(cleaned, metric) or cleaned
+    cleaned = re.sub(r"^(而|且|并且|同时|其中|具体|通常|一般|此外|相较于|相比于|与|在|当|由|对)", "", cleaned)
     cleaned = _strip_metric_noise_from_category(cleaned)
     for key, name in ACTUAL_CHINESE_METRIC_KEYWORDS + METRIC_KEYWORDS:
         if key and key in cleaned:

@@ -31,6 +31,8 @@ def find_open_pdf_urls(paper: Paper, email: str = "academicgou@example.com") -> 
     candidates.extend(_candidate_urls_from_metadata(paper.open_access_url))
     candidates.extend(_candidate_urls_from_metadata(paper.url))
     if paper.doi:
+        candidates.extend(_candidate_urls_from_metadata(f"https://doi.org/{paper.doi}"))
+    if paper.doi:
         candidates.extend(_lookup_unpaywall_pdf_urls(paper.doi, email=email))
     return _dedupe_urls(candidates)
 
@@ -106,7 +108,10 @@ def _download_pdf_candidates(paper: Paper, timeout: int = 30) -> List[str]:
     candidates: List[str] = []
     candidates.extend(_find_mdpi_pdf_urls_from_article_pages(paper, timeout=timeout))
     candidates.extend(find_open_pdf_urls(paper))
-    return _dedupe_urls(candidates)
+    deduped = _dedupe_urls(candidates)
+    if deduped:
+        logger.info("PDF candidates for %s: %s", paper.title[:80], "; ".join(deduped[:5]))
+    return deduped
 
 
 def _lookup_unpaywall_pdf(doi: str, email: str) -> str:
@@ -154,12 +159,30 @@ def _mdpi_article_url(url: str) -> str:
     if not url:
         return ""
     cleaned = url.strip()
+    doi_match = re.search(r"(?:doi\.org/)?10\.3390/([A-Za-z]+)(\d{2})(\d{2})(\d{4,5})", cleaned, flags=re.IGNORECASE)
+    if doi_match:
+        journal, volume, issue, article = doi_match.groups()
+        issn_slug = _mdpi_journal_slug(journal)
+        if issn_slug:
+            return f"https://www.mdpi.com/{issn_slug}/{int(volume)}/{int(issue)}/{int(article)}"
     match = re.match(
         r"^(https?://(?:www\.)?mdpi\.com/\d{4}-\d{4}/\d+/\d+/\d+)(?:/(?:html|htm|xml|pdf|notes))?/?(?:[?#].*)?$",
         cleaned,
         flags=re.IGNORECASE,
     )
     return match.group(1) if match else ""
+
+
+def _mdpi_journal_slug(journal_code: str) -> str:
+    return {
+        "electronics": "2079-9292",
+        "energies": "1996-1073",
+        "materials": "1996-1944",
+        "polymers": "2073-4360",
+        "sensors": "1424-8220",
+        "applsci": "2076-3417",
+        "nanomaterials": "2079-4991",
+    }.get((journal_code or "").lower(), "")
 
 
 def _mdpi_pdf_url(url: str) -> str:
@@ -190,7 +213,10 @@ def _find_mdpi_pdf_urls_from_article_pages(paper: Paper, timeout: int = 30) -> L
             candidates.extend(_extract_mdpi_pdf_urls(resp.text, article_url))
         except Exception as exc:
             logger.info("MDPI article page inspection failed for %s: %s", article_url, exc)
-    return _dedupe_urls(candidates)
+    deduped = _dedupe_urls(candidates)
+    if article_urls:
+        logger.info("MDPI PDF candidates from article pages for %s: %d", paper.title[:80], len(deduped))
+    return deduped
 
 
 def _extract_mdpi_pdf_urls(html_text: str, article_url: str) -> List[str]:
@@ -200,6 +226,12 @@ def _extract_mdpi_pdf_urls(html_text: str, article_url: str) -> List[str]:
     candidates: List[str] = []
     for match in re.finditer(
         r"""(?:href|content|data-href)=["']([^"']+\.pdf(?:\?[^"']*)?)["']""",
+        text,
+        flags=re.IGNORECASE,
+    ):
+        candidates.append(urljoin(article_url, match.group(1).strip()))
+    for match in re.finditer(
+        r"""["']([^"']*(?:article_deploy|d_attachment)[^"']+?\.pdf(?:\?[^"']*)?)["']""",
         text,
         flags=re.IGNORECASE,
     ):

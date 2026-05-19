@@ -29,6 +29,7 @@ from .chart_utils import (
 from .figure_assets import FigureAsset, FigureRegistry
 from .figure_extractor import extract_figures_from_pdf
 from .figure_inserter import insert_paper_figure_into_docx
+from .web_figure_extractor import extract_figures_from_web_page
 from .figure_selector import figure_asset_is_relevant, select_figures_for_section
 from .paper_pdf_fetcher import download_open_pdf
 
@@ -300,6 +301,176 @@ class AcademicGOUWorkflow:
         doc.save(docx_path)
         state.final_docx_path = docx_path
         self._emit(f"[AcademicGOU/TestMode] DOCX exported: {docx_path}", log_callback)
+        return state
+
+    def _run_minimal_test_mode(
+        self,
+        topic: str,
+        interest_focus: str,
+        research_depth: str,
+        phase_callback: PhaseCallback = None,
+        log_callback: LogCallback = None,
+        enable_page_limit: bool = False,
+        page_limit_override: Optional[int] = None,
+        report_name: str = "",
+    ) -> WorkflowState:
+        """Run a fast local smoke workflow with fixed references, figures, headings, and one chart."""
+        self._emit("[AcademicGOU/TestMode] Minimal test mode enabled: using local fixtures, no network search, no LLM calls.", log_callback)
+        project_dir = self._set_active_project_dir(topic, report_name)
+        state = WorkflowState(user_topic=topic, language=self.language, research_depth=research_depth)
+        page_limit = page_limit_override if page_limit_override and page_limit_override > 0 else self._default_page_limit("quick")
+        state.page_limit_enabled = bool(enable_page_limit)
+        state.page_limit = page_limit if enable_page_limit else None
+        state.translated_topic = "minimal academic workflow test"
+        state.interest_focus_user = interest_focus
+        state.translated_interest_focus = "minimal figure chart citation test"
+
+        self._call_phase(phase_callback, 1, 4, "最小化测试：有效文献夹具")
+        state.mainstream_papers = [
+            Paper(
+                title=f"Minimal validated reference {idx}",
+                authors=[f"Author {idx}"],
+                year=2020 + idx,
+                venue="Fixture Journal",
+                doi=f"10.1000/minimal-valid-{idx}",
+                url=f"https://example.test/minimal-valid-{idx}",
+            )
+            for idx in range(1, 6)
+        ]
+        state.mainstream_brief = "最小化测试简报：固定 5 篇有效文献，覆盖引用、自动图表、论文图像和 DOCX 导出链路。"
+
+        self._call_phase(phase_callback, 2, 4, "最小化测试：专注文献夹具")
+        state.focus_papers = [
+            Paper(
+                title=f"Minimal focused reference {idx}",
+                authors=[f"Focused Author {idx}"],
+                year=2021 + idx,
+                venue="Fixture Conference",
+                doi=f"10.1000/minimal-focus-{idx}",
+                url=f"https://example.test/minimal-focus-{idx}",
+            )
+            for idx in range(1, 6)
+        ]
+        state.abstract_draft = (
+            "本文用于最小化测试 AcademicGOU 全流程，验证正文、引用、自动图表、论文图像插入、"
+            "研究框架和参考文献导出是否可用。"
+        )
+
+        self._call_phase(phase_callback, 3, 4, "最小化测试：两级论文框架夹具")
+        state.report_outline = (
+            "# 固态变压器绝缘材料性能验证\n"
+            "## 材料体系与关键指标\n"
+            "### 热膨胀与尺寸稳定性\n"
+            "### 介电性能边界\n"
+            "## 图像与数据证据\n"
+            "### 论文图像来源\n"
+            "# 高频封装结构可靠性验证\n"
+            "## 热-电耦合工况\n"
+            "### 温度窗口\n"
+            "### 局部放电风险\n"
+            "## 工程化评估\n"
+            "### 结构优化路径\n"
+            "[FORMAT_SPEC]\n"
+            "font_name: SimSun\nfont_size_pt: 12\nfont_color_hex: #000000\n"
+            "heading_color_hex: #1F3A5F\nline_spacing: 1.5\nparagraph_spacing_pt: 6"
+        )
+        state.format_spec = self._extract_format_spec(state.report_outline)
+        state.research_framework = {
+            "objectives": "验证最小化测试模式\n验证图表和论文图像插入",
+            "project_topics": "T1 | 测试课题 | 图表图像 | DOCX导出 | 本地夹具 | 可验证输出",
+            "methodology": "采用本地固定文本和本地图像夹具，避免长时间 API 调用。",
+            "framework_diagram": "输入 -> 生成 -> 导出",
+            "expected_outcomes": "快速生成可检查的测试文档。",
+        }
+
+        self._call_phase(phase_callback, 4, 4, "最小化测试：DOCX导出")
+        verified_refs = self._build_verified_references(state.mainstream_papers, state.focus_papers)
+        figure_registry = FigureRegistry()
+        fixture_image = Path("examples/opendraft.png")
+        if fixture_image.exists():
+            for idx, ref in enumerate(verified_refs[:5], 1):
+                figure_registry.add(
+                    FigureAsset(
+                        figure_id=f"minimal_fig_{idx}",
+                        source_ref_index=int(ref.get("ref_index") or idx),
+                        source_title=ref.get("title", "Minimal test figure"),
+                        source_doi=ref.get("doi", ""),
+                        source_url=ref.get("url", ""),
+                        page=1,
+                        caption=f"Fig. {idx} Minimal local fixture image",
+                        image_path=str(fixture_image.resolve()),
+                    )
+                )
+        state.figure_assets = [asset.to_dict() for asset in figure_registry.assets]
+
+        sections = [
+            ("固态变压器绝缘材料性能验证", 1, "本节引用有效文献[1, 2]，用于验证一级标题下插入一张论文相关图片。"),
+            ("材料体系与关键指标", 2, "环氧树脂体系的热膨胀系数通常为30 ppm/K，而接枝改性体系的热膨胀系数降低至17 ppm/K，该段用于形成唯一一张数据分析图表[1, 2]。"),
+            ("热膨胀与尺寸稳定性", 3, "该小节只保留定性说明，避免额外触发自动图表[1]。"),
+            ("介电性能边界", 3, "该小节用于验证三级标题层级保留，不生成额外图表[2]。"),
+            ("图像与数据证据", 2, "该二级标题验证论文图像与数据证据的并列呈现[3]。"),
+            ("论文图像来源", 3, "该三级标题验证图像来源可追溯[3]。"),
+            ("高频封装结构可靠性验证", 1, "本节引用专注文献[6, 7]，用于验证第二个一级标题下插入一张论文相关图片。"),
+            ("热-电耦合工况", 2, "该二级标题说明高频封装中的热-电耦合边界[6]。"),
+            ("温度窗口", 3, "器件需在较高结温环境中保持稳定运行，但这里不强制生成比例图[6]。"),
+            ("局部放电风险", 3, "该三级标题说明局部放电风险与封装界面相关[7]。"),
+            ("工程化评估", 2, "该二级标题用于验证第二个一级标题包含两个二级标题[8]。"),
+            ("结构优化路径", 3, "该三级标题保留工程化优化路径说明[8]。"),
+        ]
+
+        doc = Document()
+        self._add_cover_page(doc, state.user_topic)
+        self._add_toc(doc)
+        doc.add_heading("摘要", level=1)
+        doc.add_paragraph(state.abstract_draft)
+        doc.add_heading("关键词", level=1)
+        doc.add_paragraph("最小化测试；图表；论文图像；DOCX导出")
+        doc.add_heading("研究报告", level=1)
+
+        chart_dir = project_dir / "charts"
+        chart_dir.mkdir(parents=True, exist_ok=True)
+        inserted_figure_ids: set[str] = set()
+        total_charts = 0
+        total_figures = 0
+        for heading, level, section_text in sections:
+            doc.add_heading(heading, level=level)
+            self._add_text_with_superscript_citations(doc, section_text)
+            total_charts += self._detect_and_insert_charts_for_section(doc, section_text, heading, chart_dir)
+            if level == 1 and total_figures < 2:
+                for asset in figure_registry.assets:
+                    if asset.figure_id in inserted_figure_ids:
+                        continue
+                    if insert_paper_figure_into_docx(doc, asset):
+                        inserted_figure_ids.add(asset.figure_id)
+                        total_figures += 1
+                        break
+
+        self._emit(
+            f"[AcademicGOU/TestMode] Extracted {len(figure_registry.assets)} fixture figures; "
+            f"inserted {total_figures}; inserted {total_charts} charts/tables.",
+            log_callback,
+        )
+
+        if state.research_framework:
+            insert_research_framework_section(doc, state.research_framework)
+
+        reference_lines = [self._format_gb_reference(i, ref) for i, ref in enumerate(verified_refs, 1)]
+        state.reference_list_text = "\n".join(reference_lines)
+        doc.add_heading("参考文献", level=1)
+        for line in reference_lines:
+            doc.add_paragraph(line)
+        if self.enable_auto_charts:
+            self._add_visualization_section(doc, verified_refs)
+        self._apply_docx_format(doc, state.format_spec)
+
+        state.report_draft = "\n\n".join(f"{heading}\n{text}" for heading, _, text in sections)
+        state.estimated_pages = self._estimate_pages(state.report_draft)
+        safe_name = re.sub(r"[\\/:*?\"<>|]+", "_", report_name.strip()) if report_name.strip() else "minimal_test"
+        filename = f"{safe_name}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.docx"
+        docx_path = self.output_dir / filename
+        doc.save(docx_path)
+        state.final_docx_path = docx_path
+        self._emit(f"[AcademicGOU/TestMode] DOCX saved: {docx_path}", log_callback)
         return state
 
     def run(
@@ -1042,6 +1213,27 @@ class AcademicGOUWorkflow:
                 continue
             try:
                 attempted += 1
+                web_assets = extract_figures_from_web_page(
+                    paper=paper,
+                    source_ref_index=source_ref_index,
+                    output_dir=figure_dir,
+                    max_figures=max_per_pdf,
+                )
+                relevant_web_assets = [
+                    asset for asset in web_assets
+                    if figure_asset_is_relevant(asset, topic_context)
+                ]
+                if not relevant_web_assets and web_assets:
+                    relevant_web_assets = web_assets[:1]
+                if relevant_web_assets:
+                    registry.extend(relevant_web_assets)
+                    processed += 1
+                    self._emit(
+                        f"[PaperFigures] Extracted {len(relevant_web_assets)} figures from article page "
+                        f"for reference [{source_ref_index}]",
+                        log_callback,
+                    )
+                    continue
                 self._emit(
                     f"[PaperFigures] Trying open PDF for reference [{source_ref_index}]: {paper.title[:100]}",
                     log_callback,
@@ -1084,7 +1276,7 @@ class AcademicGOUWorkflow:
         registry.save(registry_path)
         self._emit(
             f"[PaperFigures] Registry saved: {registry_path} "
-            f"({len(registry.assets)} figures; attempted {attempted} references, downloaded {processed} PDFs)",
+            f"({len(registry.assets)} figures; attempted {attempted} references, processed {processed} sources)",
             log_callback,
         )
         return registry

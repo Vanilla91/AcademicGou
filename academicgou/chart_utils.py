@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import io
 import os
+import re
 import tempfile
 import textwrap
 from pathlib import Path
@@ -274,22 +275,43 @@ def _draw_bar_chart(ax, chart_data: ChartData, colors: List[str]):
 
     if n_series == 1:
         vals = series_list[0].values[:len(categories)]
-        bars = ax.bar(range(n_groups), vals, color=colors[:n_groups], edgecolor="white", linewidth=0.6)
-        ax.set_xticks(range(n_groups))
-        ax.set_xticklabels(categories, rotation=30, ha="right", fontsize=9)
+        bars = ax.bar(
+            range(n_groups),
+            vals,
+            color=colors[:n_groups],
+            edgecolor=ACADEMIC_AXIS_COLOR,
+            linewidth=0.45,
+            width=0.62,
+            alpha=0.92,
+        )
+        _set_category_ticks(ax, categories, rotation=0 if n_groups <= 5 else 25)
         for bar, val in zip(bars, vals):
-            ax.text(bar.get_x() + bar.get_width() / 2, bar.get_height() + max(vals) * 0.01,
-                    f"{val:.1f}", ha="center", va="bottom", fontsize=8)
+            offset = (max(vals) - min(vals) or max(abs(v) for v in vals) or 1) * 0.025
+            ax.text(
+                bar.get_x() + bar.get_width() / 2,
+                bar.get_height() + offset,
+                _format_value(val),
+                ha="center",
+                va="bottom",
+                fontsize=7.2,
+                color=ACADEMIC_TEXT_COLOR,
+            )
     else:
-        bar_width = 0.8 / n_series
+        bar_width = 0.72 / n_series
         for i, series in enumerate(series_list):
             x_pos = [j + i * bar_width - (n_series - 1) * bar_width / 2 for j in range(n_groups)]
             vals = series.values[:n_groups]
-            ax.bar(x_pos, vals, bar_width, label=series.name,
-                   color=colors[i % len(colors)], edgecolor="white", linewidth=0.5)
-        ax.set_xticks(range(n_groups))
-        ax.set_xticklabels(categories, rotation=30, ha="right", fontsize=9)
-        ax.legend(fontsize=8)
+            ax.bar(
+                x_pos,
+                vals,
+                bar_width,
+                label=series.name,
+                color=colors[i % len(colors)],
+                edgecolor=ACADEMIC_AXIS_COLOR,
+                linewidth=0.35,
+                alpha=0.9,
+            )
+        _set_category_ticks(ax, categories, rotation=0 if n_groups <= 5 else 25)
 
 
 def _draw_line_chart(ax, chart_data: ChartData, colors: List[str]):
@@ -297,16 +319,29 @@ def _draw_line_chart(ax, chart_data: ChartData, colors: List[str]):
     for i, series in enumerate(chart_data.series):
         vals = series.values[:len(categories)]
         color = colors[i % len(colors)]
-        ax.plot(range(len(vals)), vals, marker="o", linewidth=2, markersize=6,
-                color=color, label=series.name)
-        for j, val in enumerate(vals):
-            ax.annotate(f"{val:.1f}", (j, val), textcoords="offset points",
-                        xytext=(0, 10), ha="center", fontsize=7, color=color)
-    ax.set_xticks(range(len(categories)))
-    ax.set_xticklabels(categories, rotation=30, ha="right", fontsize=9)
-    ax.grid(True, alpha=0.3, linestyle="--")
-    if len(chart_data.series) > 1:
-        ax.legend(fontsize=8)
+        ax.plot(
+            range(len(vals)),
+            vals,
+            marker="o",
+            linewidth=1.35,
+            markersize=4.2,
+            markerfacecolor="white",
+            markeredgewidth=1.0,
+            color=color,
+            label=series.name,
+        )
+        if len(vals) <= 6:
+            for j, val in enumerate(vals):
+                ax.annotate(
+                    _format_value(val),
+                    (j, val),
+                    textcoords="offset points",
+                    xytext=(0, 7),
+                    ha="center",
+                    fontsize=6.8,
+                    color=color,
+                )
+    _set_category_ticks(ax, categories, rotation=0 if len(categories) <= 6 else 25)
 
 
 def _draw_box_chart(ax, chart_data: ChartData, colors: List[str]):
@@ -321,11 +356,11 @@ def _draw_box_chart(ax, chart_data: ChartData, colors: List[str]):
         showmeans=True,
         meanline=True,
         labels=[series.name],
-        boxprops={"facecolor": "#DBEAFE", "edgecolor": "#1F3A5F", "linewidth": 1.2},
-        medianprops={"color": "#EF4444", "linewidth": 1.6},
-        meanprops={"color": "#10B981", "linewidth": 1.4},
-        whiskerprops={"color": "#1F3A5F", "linewidth": 1.1},
-        capprops={"color": "#1F3A5F", "linewidth": 1.1},
+        boxprops={"facecolor": "#EAF2F8", "edgecolor": ACADEMIC_AXIS_COLOR, "linewidth": 0.9},
+        medianprops={"color": "#D55E00", "linewidth": 1.2},
+        meanprops={"color": "#009E73", "linewidth": 1.1},
+        whiskerprops={"color": ACADEMIC_AXIS_COLOR, "linewidth": 0.85},
+        capprops={"color": ACADEMIC_AXIS_COLOR, "linewidth": 0.85},
     )
     _ = bp
     x_base = 1.0
@@ -333,46 +368,52 @@ def _draw_box_chart(ax, chart_data: ChartData, colors: List[str]):
     ax.scatter(
         [x_base + off for off in offsets],
         vals,
-        s=42,
+        s=26,
         color=colors[1] if len(colors) > 1 else "#3B82F6",
-        alpha=0.78,
+        alpha=0.72,
         edgecolors="white",
-        linewidth=0.5,
+        linewidth=0.4,
         zorder=3,
     )
     for off, val, label in zip(offsets, vals, chart_data.categories):
         ax.annotate(
-            f"{label}: {val:.1f}",
+            f"{label}: {_format_value(val)}",
             (x_base + off, val),
             textcoords="offset points",
             xytext=(8, 0),
             ha="left",
             va="center",
-            fontsize=7,
+            fontsize=6.8,
             alpha=0.86,
         )
     if vals:
         stat_text = (
-            f"n={len(vals)}  min={min(vals):.1f}  "
-            f"max={max(vals):.1f}  mean={sum(vals) / len(vals):.1f}"
+            f"n={len(vals)}  min={_format_value(min(vals))}  "
+            f"max={_format_value(max(vals))}  mean={_format_value(sum(vals) / len(vals))}"
         )
-        ax.text(0.02, 0.96, stat_text, transform=ax.transAxes, fontsize=8, va="top",
-                bbox={"boxstyle": "round,pad=0.25", "facecolor": "#F8FAFC", "edgecolor": "#CBD5E1"})
-    ax.grid(True, axis="y", alpha=0.28, linestyle="--")
+        ax.text(0.02, 0.96, stat_text, transform=ax.transAxes, fontsize=7.2, va="top")
 
 
 def _draw_pie_chart(ax, chart_data: ChartData, colors: List[str]):
     vals = chart_data.series[0].values if chart_data.series else []
-    labels = chart_data.categories[:len(vals)]
+    labels = [_wrap_tick_label(label, width=10) for label in chart_data.categories[:len(vals)]]
     wedges, texts, autotexts = ax.pie(
-        vals, labels=labels, autopct="%1.1f%%",
-        colors=colors[:len(vals)], startangle=90,
-        pctdistance=0.75, labeldistance=1.08,
+        vals,
+        labels=labels,
+        autopct="%1.1f%%",
+        colors=colors[:len(vals)],
+        startangle=90,
+        pctdistance=0.72,
+        labeldistance=1.08,
+        wedgeprops={"edgecolor": "white", "linewidth": 0.7},
     )
     for t in autotexts:
-        t.set_fontsize(8)
+        t.set_fontsize(7.2)
+        t.set_color(ACADEMIC_TEXT_COLOR)
     for t in texts:
-        t.set_fontsize(9)
+        t.set_fontsize(7.8)
+        t.set_color(ACADEMIC_TEXT_COLOR)
+    ax.axis("equal")
 
 
 def _draw_scatter_chart(ax, chart_data: ChartData, colors: List[str]):
@@ -381,17 +422,28 @@ def _draw_scatter_chart(ax, chart_data: ChartData, colors: List[str]):
         vals = series.values[:len(chart_data.categories)]
         x_vals = list(range(len(vals)))
         color = colors[i % len(colors)]
-        ax.scatter(x_vals, vals, c=color, s=80, label=series.name, alpha=0.75, edgecolors="white", linewidth=0.5)
-        # Annotate each point
-        for j, (x, y) in enumerate(zip(x_vals, vals)):
-            ax.annotate(f"({chart_data.categories[j]}, {y:.1f})",
-                        (x, y), textcoords="offset points",
-                        xytext=(0, 10), ha="center", fontsize=7, alpha=0.8)
-    ax.set_xticks(range(len(chart_data.categories)))
-    ax.set_xticklabels(chart_data.categories, rotation=30, ha="right", fontsize=9)
-    ax.grid(True, alpha=0.3, linestyle="--")
-    if len(series_list) > 1:
-        ax.legend(fontsize=8)
+        ax.scatter(
+            x_vals,
+            vals,
+            c=color,
+            s=34,
+            label=series.name,
+            alpha=0.82,
+            edgecolors=ACADEMIC_AXIS_COLOR,
+            linewidth=0.35,
+        )
+        if len(vals) <= 8:
+            for j, (x, y) in enumerate(zip(x_vals, vals)):
+                ax.annotate(
+                    f"{chart_data.categories[j]}, {_format_value(y)}",
+                    (x, y),
+                    textcoords="offset points",
+                    xytext=(0, 8),
+                    ha="center",
+                    fontsize=6.6,
+                    alpha=0.86,
+                )
+    _set_category_ticks(ax, chart_data.categories, rotation=0 if len(chart_data.categories) <= 6 else 25)
 
 
 # ── DOCX insertion helpers ─────────────────────────────────────────
@@ -683,6 +735,102 @@ def _render_flow_line(doc: Document, line: str) -> None:
             arun.font.bold = True
 
     doc.add_paragraph()  # spacer
+
+
+# Clean DOCX insertion helpers used by chart/table generation. They intentionally
+# shadow the legacy definitions above, whose rendered Chinese labels may be
+# corrupted in older checkouts.
+def insert_chart_into_docx(
+    doc: Document,
+    image_path: str,
+    title: str,
+    width_inches: float = 5.8,
+    figure_number: Optional[int] = None,
+) -> None:
+    """Insert a chart image into the DOCX document with a clean academic caption."""
+    if not image_path or not Path(image_path).exists():
+        return
+
+    caption_para = doc.add_paragraph()
+    caption_para.alignment = WD_ALIGN_PARAGRAPH.CENTER
+    number = figure_number if figure_number is not None else _next_doc_counter(doc, "figure")
+    caption_run = caption_para.add_run(f"图 {number} {title}")
+    caption_run.font.size = Pt(10)
+    caption_run.font.bold = True
+    caption_run.font.color.rgb = RGBColor(0x33, 0x33, 0x33)
+
+    img_para = doc.add_paragraph()
+    img_para.alignment = WD_ALIGN_PARAGRAPH.CENTER
+    img_para.add_run().add_picture(image_path, width=Inches(width_inches))
+    doc.add_paragraph()
+
+
+def insert_comparison_table(
+    doc: Document,
+    table_data: TableData,
+    table_number: Optional[int] = None,
+) -> None:
+    """Insert a formatted comparison table with journal-style captioning."""
+    if not table_data or not table_data.rows:
+        return
+
+    headers = table_data.headers if table_data.headers else [f"列{i + 1}" for i in range(len(table_data.rows[0]))]
+    n_cols = len(headers)
+    rows = []
+    for row in table_data.rows:
+        normalized = list(row)
+        if len(normalized) < n_cols:
+            normalized += [""] * (n_cols - len(normalized))
+        elif len(normalized) > n_cols:
+            normalized = normalized[:n_cols]
+        rows.append(normalized)
+
+    if table_data.title:
+        title_para = doc.add_paragraph()
+        title_para.alignment = WD_ALIGN_PARAGRAPH.CENTER
+        number = table_number if table_number is not None else _next_doc_counter(doc, "table")
+        title_run = title_para.add_run(f"表 {number} {table_data.title}")
+        title_run.font.size = Pt(10)
+        title_run.font.bold = True
+        title_run.font.color.rgb = RGBColor(0x33, 0x33, 0x33)
+
+    table = doc.add_table(rows=len(rows) + 1, cols=n_cols)
+    table.style = "Table Grid"
+    table.alignment = WD_TABLE_ALIGNMENT.CENTER
+    for j, header in enumerate(headers):
+        cell = table.rows[0].cells[j]
+        cell.text = ""
+        paragraph = cell.paragraphs[0]
+        paragraph.alignment = WD_ALIGN_PARAGRAPH.CENTER
+        run = paragraph.add_run(str(header))
+        run.font.size = Pt(9)
+        run.font.bold = True
+        run.font.color.rgb = RGBColor(0xFF, 0xFF, 0xFF)
+        shading = cell._element.get_or_add_tcPr()
+        shd = shading.makeelement(qn("w:shd"), {
+            qn("w:val"): "clear",
+            qn("w:color"): "auto",
+            qn("w:fill"): "1F3A5F",
+        })
+        shading.append(shd)
+
+    for i, row in enumerate(rows):
+        for j, value in enumerate(row):
+            cell = table.rows[i + 1].cells[j]
+            cell.text = ""
+            paragraph = cell.paragraphs[0]
+            paragraph.alignment = WD_ALIGN_PARAGRAPH.CENTER if j > 0 else WD_ALIGN_PARAGRAPH.LEFT
+            run = paragraph.add_run(str(value))
+            run.font.size = Pt(9)
+            if i % 2 == 1:
+                shading = cell._element.get_or_add_tcPr()
+                shd = shading.makeelement(qn("w:shd"), {
+                    qn("w:val"): "clear",
+                    qn("w:color"): "auto",
+                    qn("w:fill"): "F6F8FB",
+                })
+                shading.append(shd)
+    doc.add_paragraph()
 
 
 # ── Process all detections for a section ────────────────────────────

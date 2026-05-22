@@ -12,8 +12,10 @@ from .models import Paper
 logger = logging.getLogger(__name__)
 
 
-CAPTION_RE = re.compile(
-    r"(?im)^\s*(?:fig(?:ure)?\.?\s*\d+[a-z]?|figure\s+\d+[a-z]?|图\s*\d+[a-z]?)[：:.\s].{0,240}"
+CAPTION_PREFIX_RE = re.compile(r"(?i)^\s*(?:fig(?:ure)?\.?\s*\d+[a-z]?|\u56fe\s*\d+[a-z]?)\b")
+CAPTION_BOUNDARY_RE = re.compile(
+    r"(?i)^\s*(?:fig(?:ure)?\.?\s*\d+[a-z]?|\u56fe\s*\d+[a-z]?|table\s*\d+[a-z]?|\u8868\s*\d+[a-z]?|"
+    r"references?|acknowledg(?:e)?ments?|abstract|keywords?|introduction|conclusions?)\b"
 )
 
 
@@ -90,15 +92,38 @@ def extract_figures_from_pdf(
 
 
 def _find_caption(page_text: str, fallback_title: str) -> str:
-    for match in CAPTION_RE.finditer(page_text or ""):
-        caption = normalize_figure_caption(match.group(0), fallback="")
-        if caption:
+    lines = [(line or "").strip() for line in (page_text or "").splitlines()]
+    for index, line in enumerate(lines):
+        if not CAPTION_PREFIX_RE.match(line):
+            continue
+
+        parts = [line]
+        for next_line in lines[index + 1 : index + 5]:
+            next_line = next_line.strip()
+            if not next_line:
+                if _caption_has_title_text(" ".join(parts)):
+                    break
+                continue
+            if CAPTION_BOUNDARY_RE.match(next_line):
+                break
+            parts.append(next_line)
+            if len(" ".join(parts)) >= 240:
+                break
+
+        caption = normalize_figure_caption(" ".join(parts), fallback="")
+        if caption and _caption_has_title_text(caption):
             return caption
     return f"Referenced paper figure: {fallback_title[:120]}"
 
 
 def _has_explicit_figure_caption(caption: str) -> bool:
-    return bool(re.match(r"(?i)^\s*(?:fig(?:ure)?\.?\s*\d+[a-z]?|figure\s+\d+[a-z]?|图\s*\d+[a-z]?)\b", caption or ""))
+    return bool(CAPTION_PREFIX_RE.match(caption or ""))
+
+
+def _caption_has_title_text(caption: str) -> bool:
+    text = normalize_figure_caption(caption, fallback="")
+    text = CAPTION_PREFIX_RE.sub("", text, count=1).strip(" .:\uFF1A-\u2013\u2014")
+    return bool(re.search(r"[A-Za-z\u4e00-\u9fff]", text))
 
 
 def _is_likely_author_or_decorative_image(

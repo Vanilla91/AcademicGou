@@ -1,7 +1,14 @@
 from pathlib import Path
 
 from academicgou.models import Paper
-from academicgou.paper_pdf_fetcher import download_open_pdf, find_open_pdf_url, find_open_pdf_urls
+from academicgou.paper_pdf_fetcher import (
+    _extract_openalex_pdf_urls,
+    _extract_pdf_links_from_html,
+    _looks_like_pdf_url,
+    find_open_pdf_urls,
+    download_open_pdf,
+    find_open_pdf_url,
+)
 
 
 def test_mdpi_article_url_is_normalized_to_pdf_url():
@@ -142,3 +149,60 @@ def test_html_body_from_pdf_like_url_is_not_saved(monkeypatch, tmp_path: Path):
 
     assert download_open_pdf(paper, tmp_path) is None
     assert list(tmp_path.glob("*.pdf")) == []
+
+
+def test_openalex_pdf_button_link_is_extracted():
+    html = """
+    <a href="https://pubs.rsc.org/en/content/articlepdf/2025/mh/d5mh01525a"
+       class="v-btn" target="_blank">
+       <span class="v-btn__content"> PDF </span>
+    </a>
+    """
+
+    urls = _extract_pdf_links_from_html(html, "https://openalex.org/W123")
+
+    assert urls == ["https://pubs.rsc.org/en/content/articlepdf/2025/mh/d5mh01525a"]
+    assert _looks_like_pdf_url(urls[0])
+
+
+def test_openalex_api_locations_provide_articlepdf_url():
+    data = {
+        "best_oa_location": {
+            "pdf_url": "https://pubs.rsc.org/en/content/articlepdf/2025/mh/d5mh01525a",
+            "landing_page_url": "https://pubs.rsc.org/en/content/articlelanding/2025/mh/d5mh01525a",
+        },
+        "locations": [],
+    }
+
+    assert _extract_openalex_pdf_urls(data) == [
+        "https://pubs.rsc.org/en/content/articlepdf/2025/mh/d5mh01525a"
+    ]
+
+
+def test_mdpi_short_doi_journal_code_is_normalized():
+    paper = Paper(
+        title="Energies DOI fixture",
+        authors=[],
+        year=2025,
+        venue="Energies",
+        doi="10.3390/en18236343",
+        url="",
+    )
+
+    assert "https://www.mdpi.com/1996-1073/18/23/6343/pdf" in find_open_pdf_urls(paper)
+
+
+def test_preprints_doi_adds_download_candidates():
+    paper = Paper(
+        title="Preprints fixture",
+        authors=[],
+        year=2025,
+        venue="Preprints",
+        doi="10.20944/preprints202512.1810.v1",
+        url="",
+    )
+
+    assert find_open_pdf_urls(paper)[:2] == [
+        "https://www.preprints.org/manuscript/202512.1810/v1/download",
+        "https://www.preprints.org/frontend/manuscript/202512.1810/v1/download",
+    ]

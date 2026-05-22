@@ -28,28 +28,32 @@ def extract_figures_from_web_page(
     timeout: int = 20,
 ) -> List[FigureAsset]:
     """Extract paper-related figures from the article web page before trying PDF download."""
-    article_url = (paper.url or paper.open_access_url or "").strip()
-    if not article_url or not article_url.lower().startswith(("http://", "https://")):
+    article_urls = _candidate_article_urls(paper)
+    if not article_urls:
         return []
 
-    try:
-        resp = requests.get(article_url, timeout=timeout, headers=_headers(article_url))
-        if not resp.ok:
-            logger.info("Article page figure scan failed for %s: HTTP %s", article_url, resp.status_code)
-            return []
-    except Exception as exc:
-        logger.info("Article page figure scan failed for %s: %s", article_url, exc)
-        return []
+    all_candidates: List[tuple[str, str, str]] = []
+    for article_url in article_urls:
+        all_candidates.extend((url, caption, article_url) for url, caption in _mdpi_res_figure_candidates(article_url))
+        try:
+            resp = requests.get(article_url, timeout=timeout, headers=_headers(article_url))
+            if not resp.ok:
+                logger.info("Article page figure scan failed for %s: HTTP %s", article_url, resp.status_code)
+                continue
+        except Exception as exc:
+            logger.info("Article page figure scan failed for %s: %s", article_url, exc)
+            continue
 
-    candidates = _find_figure_candidates(BeautifulSoup(resp.text or "", "html.parser"), article_url)
-    logger.info("Article page figure candidates for %s: %d", article_url, len(candidates))
-    if not candidates:
+        candidates = _find_figure_candidates(BeautifulSoup(resp.text or "", "html.parser"), article_url)
+        all_candidates.extend((url, caption, article_url) for url, caption in candidates)
+        logger.info("Article page figure candidates for %s: %d", article_url, len(candidates))
+    if not all_candidates:
         return []
 
     output_dir.mkdir(parents=True, exist_ok=True)
     assets: List[FigureAsset] = []
     seen_hashes: set[str] = set()
-    for image_url, caption in candidates:
+    for image_url, caption, article_url in _dedupe_candidate_triples(all_candidates):
         if max_figures is not None and len(assets) >= max_figures:
             break
         try:
@@ -92,6 +96,7 @@ def extract_figures_from_web_page(
 
 def _find_figure_candidates(soup: BeautifulSoup, article_url: str) -> List[tuple[str, str]]:
     candidates: List[tuple[str, str]] = []
+    candidates.extend(_find_semantic_scholar_figure_candidates(soup, article_url))
     containers = list(soup.find_all("figure"))
     containers.extend(soup.find_all(class_=re.compile(r"(html-fig|art-fig|figure|figures|graphic|image)", re.I)))
     for container in containers:
@@ -128,11 +133,181 @@ def _find_figure_candidates(soup: BeautifulSoup, article_url: str) -> List[tuple
     deduped: List[tuple[str, str]] = []
     seen: set[str] = set()
     for url, caption in candidates:
+        key = _figure_candidate_key(url)
+        if not url or key in seen:
+            continue
+        seen.add(key)
+        deduped.append((url, caption))
+    return deduped
+
+
+def _figure_candidate_key(url: str) -> str:
+    parsed = urlparse(url or "")
+    lowered = (url or "").lower()
+    if "figures.semanticscholar.org" in lowered:
+        path = re.sub(r"/\d+px/", "/", parsed.path)
+        return f"{parsed.netloc.lower()}{path.lower()}"
+    return url or ""
+
+
+def _find_semantic_scholar_figure_candidates(soup: BeautifulSoup, article_url: str) -> List[tuple[str, str]]:
+    """Extract Semantic Scholar figure thumbnails from its figure list markup."""
+    if "semanticscholar.org" not in urlparse(article_url or "").netloc.lower():
+        return []
+    candidates: List[tuple[str, str]] = []
+    selectors = [
+        "img.figure-list__figure-image",
+        "img[data-test-id='figure-thumbnail-img']",
+        "img[src*='figures.semanticscholar.org']",
+        "img[srcset*='figures.semanticscholar.org']",
+    ]
+    for selector in selectors:
+        for img in soup.select(selector):
+            src = _semantic_scholar_image_src(img) or _image_src(img)
+            if not src:
+                continue
+            caption = img.get("alt", "") or img.get("title", "") or "Semantic Scholar figure"
+            candidates.append((urljoin(article_url, src), caption))
+    return candidates
+
+
+def _semantic_scholar_image_src(img) -> str:
+    srcset = (img.get("srcset") or "").strip()
+    if srcset:
+        parsed: List[tuple[int, str]] = []
+        for part in srcset.split(","):
+            bits = part.strip().split()
+            if not bits:
+                continue
+            url = bits[0].strip()
+            scale = 1
+            if len(bits) > 1:
+                scale_match = re.search(r"(\d+)x", bits[1])
+                if scale_match:
+                    scale = int(scale_match.group(1))
+                px_match = re.search(r"/(\d+)px/", url)
+                if px_match:
+                    scale = max(scale, int(px_match.group(1)))
+            parsed.append((scale, url))
+        if parsed:
+            return max(parsed, key=lambda item: item[0])[1]
+    return (img.get("src") or "").strip()
+
+
+def _candidate_article_urls(paper: Paper) -> List[str]:
+    urls: List[str] = []
+    for raw in (paper.open_access_url, paper.pdf_url, paper.url):
+        url = (raw or "").strip()
+        if not url:
+            continue
+        if _is_aggregator_url(url):
+            continue
+        urls.append(_article_url_from_pdfish_url(url))
+    if paper.doi:
+        urls.append(f"https://doi.org/{paper.doi}")
+        mdpi = _mdpi_article_url_from_doi(paper.doi)
+        if mdpi:
+            urls.insert(0, mdpi)
+    # Aggregator pages are last-resort only.
+    for raw in (paper.open_access_url, paper.pdf_url, paper.url):
+        url = (raw or "").strip()
+        if url and _is_aggregator_url(url):
+            urls.append(url)
+    return _dedupe_urls([url for url in urls if url.lower().startswith(("http://", "https://"))])
+
+
+def _is_aggregator_url(url: str) -> bool:
+    host = urlparse(url or "").netloc.lower()
+    return any(host.endswith(domain) for domain in ("semanticscholar.org", "openalex.org"))
+
+
+def _article_url_from_pdfish_url(url: str) -> str:
+    return re.sub(r"/(?:pdf|pdf-vor)(?:[?#].*)?$", "", url.strip(), flags=re.I)
+
+
+def _mdpi_article_url_from_doi(doi: str) -> str:
+    match = re.search(r"10\.3390/([A-Za-z]+)(\d{2})(\d{2})(\d{4,5})", doi or "", flags=re.I)
+    if not match:
+        return ""
+    journal, volume, issue, article = match.groups()
+    issn = {
+        "en": "1996-1073",
+        "ma": "1996-1944",
+        "polym": "2073-4360",
+        "s": "1424-8220",
+        "app": "2076-3417",
+        "nano": "2079-4991",
+        "electronics": "2079-9292",
+        "energies": "1996-1073",
+        "materials": "1996-1944",
+        "polymers": "2073-4360",
+        "sensors": "1424-8220",
+        "applsci": "2076-3417",
+        "nanomaterials": "2079-4991",
+    }.get(journal.lower(), "")
+    return f"https://www.mdpi.com/{issn}/{int(volume)}/{int(issue)}/{int(article)}" if issn else ""
+
+
+def _mdpi_res_figure_candidates(article_url: str) -> List[tuple[str, str]]:
+    match = re.match(
+        r"^https?://(?:www\.)?mdpi\.com/(?P<issn>\d{4}-\d{4})/(?P<vol>\d+)/(?P<issue>\d+)/(?P<article>\d+)",
+        article_url or "",
+        flags=re.I,
+    )
+    if not match:
+        return []
+    journal = {
+        "2079-9292": "electronics",
+        "1996-1073": "energies",
+        "1996-1944": "materials",
+        "2073-4360": "polymers",
+        "1424-8220": "sensors",
+        "2076-3417": "applsci",
+        "2079-4991": "nanomaterials",
+    }.get(match.group("issn"), "")
+    if not journal:
+        return []
+    volume = int(match.group("vol"))
+    article = int(match.group("article"))
+    stem = f"{journal}-{volume:02d}-{article:05d}"
+    base = f"https://mdpi-res.com/d_attachment/{journal}/{stem}/article_deploy/html/images"
+    return [(f"{base}/{stem}-g{idx:03d}.png", f"Figure {idx}") for idx in range(1, 11)]
+
+
+def _dedupe_urls(urls: List[str]) -> List[str]:
+    seen: set[str] = set()
+    result: List[str] = []
+    for url in urls:
         if not url or url in seen:
             continue
         seen.add(url)
-        deduped.append((url, caption))
-    return deduped
+        result.append(url)
+    return result
+
+
+def _dedupe_candidate_triples(candidates: List[tuple[str, str, str]]) -> List[tuple[str, str, str]]:
+    by_url: dict[str, tuple[str, str, str]] = {}
+    order: List[str] = []
+    for url, caption, article_url in candidates:
+        if not url:
+            continue
+        existing = by_url.get(url)
+        if existing is None:
+            by_url[url] = (url, caption, article_url)
+            order.append(url)
+            continue
+        if _caption_quality_score(caption) > _caption_quality_score(existing[1]):
+            by_url[url] = (url, caption, article_url)
+    return [by_url[url] for url in order]
+
+
+def _caption_quality_score(caption: str) -> int:
+    text = " ".join((caption or "").split())
+    if not text:
+        return -1
+    if re.match(r"(?i)^\s*(?:fig(?:ure)?\.?\s*\d+[a-z]?|\u56fe\s*\d+[a-z]?)[\s.:：]*$", text):
+        return 0
+    return len(text)
 
 
 def _image_src(img) -> str:
@@ -157,6 +332,8 @@ def _url_looks_like_paper_figure(url: str) -> bool:
     lowered = (url or "").lower()
     if any(bad in lowered for bad in ("logo", "avatar", "author", "profile", "portrait", "icon", "social")):
         return False
+    if "figures.semanticscholar.org" in lowered:
+        return True
     return any(token in lowered for token in ("figure", "/fig", "fig-", "fig_", "article_deploy", "d_attachment", "manuscript", "graphic"))
 
 

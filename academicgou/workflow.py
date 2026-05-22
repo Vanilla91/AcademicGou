@@ -20,11 +20,13 @@ from docx.oxml import OxmlElement
 from .models import WorkflowState, Paper
 from .search import hybrid_search_recent
 from engine.utils.agent_runner import setup_model
-from .data_detector import detect_comparisons, ComparisonType
+from .data_detector import detect_comparisons, ComparisonType, ChartData, SeriesData, TableData
 from .chart_utils import (
     process_section_detections,
     insert_research_framework_section,
     insert_comparison_table,
+    generate_chart_image,
+    insert_chart_into_docx,
 )
 from .figure_assets import FigureAsset, FigureRegistry
 from .figure_extractor import extract_figures_from_pdf
@@ -65,6 +67,7 @@ class AcademicGOUWorkflow:
         self.output_dir = output_dir or Path("tests/outputs/academicgou")
         self.output_dir.mkdir(parents=True, exist_ok=True)
         self.minimal_test_mode = bool(minimal_test_mode)
+        self.model_temperature = model_temperature
         self.model = None if self.minimal_test_mode else setup_model(temperature_override=model_temperature)
         self.enable_concurrency = enable_concurrency
         self.search_concurrency = max(1, int(search_concurrency))
@@ -454,9 +457,21 @@ class AcademicGOUWorkflow:
         if state.research_framework:
             insert_research_framework_section(doc, state.research_framework)
 
-        reference_lines = [self._format_gb_reference(i, ref) for i, ref in enumerate(verified_refs, 1)]
+        reference_items = [
+            {
+                "title": ref.title,
+                "authors": ", ".join(ref.authors) if ref.authors else "Unknown",
+                "year": str(ref.year),
+                "doi": ref.doi,
+                "url": ref.url,
+            }
+            for ref in verified_refs
+        ]
+        reference_lines = [self._format_gb_reference(i, ref) for i, ref in enumerate(reference_items, 1)]
         state.reference_list_text = "\n".join(reference_lines)
-        doc.add_heading("参考文献", level=1)
+        ref_heading = doc.add_paragraph()
+        ref_run = ref_heading.add_run("参考文献")
+        ref_run.bold = True
         for line in reference_lines:
             doc.add_paragraph(line)
         if self.enable_auto_charts:
@@ -470,6 +485,219 @@ class AcademicGOUWorkflow:
         docx_path = self.output_dir / filename
         doc.save(docx_path)
         state.final_docx_path = docx_path
+        self._emit(f"[AcademicGOU/TestMode] DOCX saved: {docx_path}", log_callback)
+        return state
+
+    def _run_minimal_test_mode_v2(
+        self,
+        topic: str,
+        interest_focus: str,
+        research_depth: str = "deep",
+        phase_callback: PhaseCallback = None,
+        log_callback: LogCallback = None,
+        enable_page_limit: bool = False,
+        page_limit_override: Optional[int] = None,
+        report_name: str = "",
+    ) -> WorkflowState:
+        """Deterministic smoke test matching the UI minimal-test contract."""
+        total = 4
+        self._call_phase(phase_callback, 1, total, "最小化测试：检索5篇有效文献")
+        state = WorkflowState(user_topic=topic, language=self.language, research_depth=research_depth)
+        state.interest_focus_user = interest_focus
+        state.translated_topic = topic
+        state.translated_interest_focus = interest_focus
+        page_limit = page_limit_override if page_limit_override and page_limit_override > 0 else self._default_page_limit(research_depth)
+        state.page_limit_enabled = bool(enable_page_limit)
+        state.page_limit = page_limit if enable_page_limit else None
+
+        mainstream_titles = [
+            "Medium-voltage solid-state transformer insulation coordination review",
+            "High-frequency transformer insulation design for power electronic converters",
+            "Thermal management of medium-frequency transformers in SST systems",
+            "Partial discharge behavior in compact high-voltage transformer structures",
+            "Reliability assessment of wide-bandgap based power conversion equipment",
+        ]
+        focus_titles = [
+            "Epoxy nanocomposite insulation for high-frequency transformer windings",
+            "Polyimide insulation lifetime under repetitive square-wave voltage",
+            "Thermal expansion matching in high-voltage power module packaging",
+            "Partial discharge suppression in compact medium-voltage transformers",
+            "Electro-thermal coupling reliability of solid-state transformer insulation",
+        ]
+        state.mainstream_papers = [
+            Paper(
+                title=title,
+                authors=["AcademicGOU Fixture"],
+                year=2025 - (idx % 3),
+                venue="Minimal Test Corpus",
+                doi=f"10.0000/minimal-main-{idx}",
+                url=f"https://example.org/minimal-main-{idx}",
+                abstract="Minimal-test fixture paper for first-round focused retrieval.",
+            )
+            for idx, title in enumerate(mainstream_titles, 1)
+        ]
+        state.focus_papers = [
+            Paper(
+                title=title,
+                authors=["AcademicGOU Fixture"],
+                year=2025 - (idx % 3),
+                venue="Minimal Focus Corpus",
+                doi=f"10.0000/minimal-focus-{idx}",
+                url=f"https://example.org/minimal-focus-{idx}",
+                abstract="Minimal-test fixture paper for focused literature generation.",
+            )
+            for idx, title in enumerate(focus_titles, 1)
+        ]
+        verified_refs = state.mainstream_papers + state.focus_papers
+        self._emit(
+            "[AcademicGOU/TestMode] Retrieval fixed at 5 mainstream papers and 5 focused papers.",
+            log_callback,
+        )
+
+        self._call_phase(phase_callback, 2, total, "最小化测试：生成2个一级标题")
+        state.report_outline = "\n".join(
+            [
+                "1 固态变压器绝缘材料性能验证",
+                "1.1 材料体系与关键指标",
+                "1.1.1 热膨胀与尺寸稳定性",
+                "2 高频封装结构可靠性验证",
+                "2.1 热-电耦合工况",
+                "2.1.1 局部放电风险",
+            ]
+        )
+        state.format_spec = (
+            "正文一级标题2个；每个一级标题下设置1个二级标题和1个三级标题；"
+            "插入1张论文图片、1张数据图表和1张表格。"
+        )
+
+        figure_registry = FigureRegistry()
+        fixture_image = Path("examples/opendraft.png")
+        if fixture_image.exists():
+            for idx, ref in enumerate(state.focus_papers[:5], 1):
+                figure_registry.add(
+                    FigureAsset(
+                        figure_id=f"minimal-figure-{idx}",
+                        source_ref_index=5 + idx,
+                        source_title=ref.title,
+                        source_doi=ref.doi,
+                        source_url=ref.url,
+                        page=idx,
+                        caption=f"图{idx} {ref.title}中的关键结构示意",
+                        image_path=str(fixture_image.resolve()),
+                        license_note="Minimal-test local fixture; replace with traceable open-access figures in normal runs.",
+                    )
+                )
+        state.figure_assets = [asset.to_dict() for asset in figure_registry.assets]
+        self._emit(
+            f"[AcademicGOU/TestMode] Figure extraction attempt fixed at 5; extracted {len(figure_registry.assets)} fixture figures.",
+            log_callback,
+        )
+
+        self._call_phase(phase_callback, 3, total, "最小化测试：写入图片、表格与数据图表")
+        doc = Document()
+        doc.add_heading(report_name.strip() or topic.strip() or "最小化测试报告", level=0)
+        doc.add_paragraph(f"研究主题：{topic}")
+        doc.add_paragraph(f"关注方向：{interest_focus}")
+
+        chart_dir = self._project_artifact_dir() / "charts"
+        inserted_figures = 0
+        inserted_tables = 0
+        inserted_charts = 0
+
+        sections = [
+            (
+                "固态变压器绝缘材料性能验证",
+                "材料体系与关键指标",
+                "热膨胀与尺寸稳定性",
+                "面向中压固态变压器的绝缘材料筛选，需要同时关注热膨胀匹配、介电强度与长期耐热稳定性。已有研究表明，环氧树脂体系可作为基准方案，而接枝改性体系能够在保持工艺兼容性的同时降低热失配风险[1-2]。",
+                (
+                    "在相同测试条件下，环氧树脂体系的热膨胀系数为30 ppm/K，而接枝改性体系的热膨胀系数降低至17 ppm/K。"
+                    "这一对比说明改性界面能够降低封装结构中的热机械应力，并为后续绝缘寿命验证提供数据基础[3]。"
+                    "从工程应用角度看，热膨胀系数下降幅度越明显，越有利于提升高频运行下的尺寸稳定性和界面可靠性。"
+                ),
+            ),
+            (
+                "高频封装结构可靠性验证",
+                "热-电耦合工况",
+                "局部放电风险",
+                "高频封装结构的可靠性主要受重复脉冲电压、局部温升和界面缺陷共同影响。最小化测试仅保留一组代表性论述，用于检查标题层级、引用上标、图片插入和图表生成链路是否稳定[4-5]。",
+                "在热-电耦合工况下，应优先控制绕组边缘场强和绝缘界面空隙，避免局部放电在长期运行中累积为不可逆损伤[6]。",
+            ),
+        ]
+
+        for idx, (h1, h2, h3, l2_text, l3_text) in enumerate(sections):
+            doc.add_heading(h1, level=1)
+            if idx == 0 and figure_registry.assets:
+                if insert_paper_figure_into_docx(doc, figure_registry.assets[0]):
+                    inserted_figures = 1
+            doc.add_heading(h2, level=2)
+            self._add_text_with_superscript_citations(doc, l2_text)
+            if idx == 0:
+                chart_path = generate_chart_image(
+                    ChartData(
+                        chart_type="bar",
+                        title="材料热膨胀系数对比",
+                        x_label="材料体系",
+                        y_label="热膨胀系数(ppm/K)",
+                        categories=["环氧树脂体系", "接枝改性体系"],
+                        series=[SeriesData(name="热膨胀系数", values=[30.0, 17.0])],
+                    ),
+                    chart_dir,
+                )
+                if chart_path:
+                    insert_chart_into_docx(doc, chart_path, "材料热膨胀系数对比")
+                    inserted_charts = 1
+                insert_comparison_table(
+                    doc,
+                    TableData(
+                        title="材料热膨胀系数对比",
+                        headers=["材料体系", "热膨胀系数(ppm/K)", "测试用途"],
+                        rows=[
+                            ["环氧树脂体系", "30", "基准绝缘封装"],
+                            ["接枝改性体系", "17", "热失配抑制"],
+                        ],
+                    ),
+                )
+                inserted_tables = 1
+            doc.add_heading(h3, level=3)
+            self._add_text_with_superscript_citations(doc, l3_text)
+
+        reference_items = [
+            {
+                "title": ref.title,
+                "authors": ", ".join(ref.authors) if ref.authors else "Unknown",
+                "year": str(ref.year),
+                "doi": ref.doi,
+                "url": ref.url,
+            }
+            for ref in verified_refs
+        ]
+        reference_lines = [self._format_gb_reference(i, ref) for i, ref in enumerate(reference_items, 1)]
+        state.reference_list_text = "\n".join(reference_lines)
+        ref_heading = doc.add_paragraph()
+        ref_run = ref_heading.add_run("参考文献")
+        ref_run.bold = True
+        for line in reference_lines:
+            doc.add_paragraph(line)
+        self._apply_docx_format(doc, state.format_spec)
+
+        self._call_phase(phase_callback, 4, total, "最小化测试：保存DOCX")
+        state.report_draft = "\n\n".join(
+            f"{h1}\n{h2}\n{l2_text}\n{h3}\n{l3_text}"
+            for h1, h2, h3, l2_text, l3_text in sections
+        )
+        state.estimated_pages = self._estimate_pages(state.report_draft)
+        safe_name = re.sub(r"[\\/:*?\"<>|]+", "_", report_name.strip()) if report_name.strip() else "minimal_test"
+        filename = f"{safe_name}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.docx"
+        docx_path = self.output_dir / filename
+        doc.save(docx_path)
+        state.final_docx_path = docx_path
+        self._emit(
+            "[AcademicGOU/TestMode] Minimal spec applied: "
+            f"mainstream=5 focus=5 extracted_figures={len(figure_registry.assets)} "
+            f"inserted_figures={inserted_figures} tables={inserted_tables} charts={inserted_charts}.",
+            log_callback,
+        )
         self._emit(f"[AcademicGOU/TestMode] DOCX saved: {docx_path}", log_callback)
         return state
 
@@ -500,15 +728,11 @@ class AcademicGOUWorkflow:
     ) -> WorkflowState:
         self._set_active_project_dir(topic, report_name)
         if self.minimal_test_mode:
-            return self._run_minimal_test_mode(
-                topic=topic,
-                interest_focus=interest_focus,
-                research_depth=research_depth,
-                phase_callback=phase_callback,
-                log_callback=log_callback,
-                enable_page_limit=enable_page_limit,
-                page_limit_override=page_limit_override,
-                report_name=report_name,
+            if self.model is None:
+                self.model = setup_model(temperature_override=self.model_temperature)
+            self._emit(
+                "[AcademicGOU/TestMode] Minimal test mode uses the normal API workflow with constrained counts.",
+                log_callback,
             )
 
         state = WorkflowState(user_topic=topic, language=self.language, research_depth=research_depth)
@@ -518,9 +742,9 @@ class AcademicGOUWorkflow:
         state.prompt_overrides = prompt_overrides or {}
         reference_block = f"\n\nUser provided reference material:\n{reference_material}\n" if reference_material else ""
         # Depth segmentation is deprecated; keep deep mode behavior only.
-        research_depth = "deep"
-        depth_rows_main = max(1, int(mainstream_rows or 30))
-        depth_rows_focus = max(1, int(focus_rows or 15))
+        research_depth = "minimal" if self.minimal_test_mode else "deep"
+        depth_rows_main = 5 if self.minimal_test_mode else max(1, int(mainstream_rows or 30))
+        depth_rows_focus = 5 if self.minimal_test_mode else max(1, int(focus_rows or 15))
         y_from = min(year_from, year_to)
         y_to = max(year_from, year_to)
         self._emit(
@@ -555,7 +779,15 @@ class AcademicGOUWorkflow:
             log_callback=log_callback,
         )
         mainstream_target = max(1, math.ceil(depth_rows_main * 0.8))
-        if len(state.mainstream_papers) < mainstream_target or mainstream_avg_rel < 80 or mainstream_strong_ratio < 80 or mainstream_strong_count < mainstream_target:
+        if self.minimal_test_mode and len(state.mainstream_papers) < 5:
+            self._emit(
+                f"[AcademicGOU/TestMode] Mainstream retrieval found only {len(state.mainstream_papers)}/5 papers; continuing minimal flow.",
+                log_callback,
+            )
+        if (
+            not self.minimal_test_mode
+            and (len(state.mainstream_papers) < mainstream_target or mainstream_avg_rel < 80 or mainstream_strong_ratio < 80 or mainstream_strong_count < mainstream_target)
+        ):
             msg = (
                 f"主流检索在完成多轮融合后仍相关度不足：当前查找到强相关文献 {mainstream_strong_count} 篇，"
                 f"阶段累计相关文献 {len(state.mainstream_papers)} 篇，"
@@ -609,7 +841,15 @@ class AcademicGOUWorkflow:
             log_callback=log_callback,
         )
         focus_target = max(1, math.ceil(depth_rows_focus * 0.8))
-        if len(state.focus_papers) < focus_target or focus_avg_rel < 80 or focus_strong_ratio < 80 or focus_strong_count < focus_target:
+        if self.minimal_test_mode and len(state.focus_papers) < 5:
+            self._emit(
+                f"[AcademicGOU/TestMode] Focus retrieval found only {len(state.focus_papers)}/5 papers; continuing minimal flow.",
+                log_callback,
+            )
+        if (
+            not self.minimal_test_mode
+            and (len(state.focus_papers) < focus_target or focus_avg_rel < 80 or focus_strong_ratio < 80 or focus_strong_count < focus_target)
+        ):
             msg = (
                 f"兴趣检索在完成多轮融合后仍相关度不足：当前查找到强相关文献 {focus_strong_count} 篇，"
                 f"阶段累计相关文献 {len(state.focus_papers)} 篇，"
@@ -683,17 +923,26 @@ class AcademicGOUWorkflow:
         # 4) 草稿生成 + 最终确认 + DOCX导出
         self._call_phase(phase_callback, 4, total, "研究报告生成与导出")
         verified_refs = self._build_verified_references(state.mainstream_papers, state.focus_papers)
-        figure_registry = self._collect_paper_figures(
-            state.mainstream_papers,
-            state.focus_papers,
-            verified_refs,
-            topic_context=(
-                f"{state.user_topic} {state.translated_topic} "
-                f"{state.interest_focus_user} {state.translated_interest_focus} "
-                f"{state.abstract_draft}"
-            ),
-            log_callback=log_callback,
-        )
+        old_figure_limits = (self.max_figure_pdfs, self.max_figures_per_pdf, self.max_inserted_paper_figures)
+        if self.minimal_test_mode:
+            self.max_figure_pdfs = 5
+            self.max_figures_per_pdf = 1
+            self.max_inserted_paper_figures = 1
+        try:
+            figure_registry = self._collect_paper_figures(
+                state.mainstream_papers,
+                state.focus_papers,
+                verified_refs,
+                topic_context=(
+                    f"{state.user_topic} {state.translated_topic} "
+                    f"{state.interest_focus_user} {state.translated_interest_focus} "
+                    f"{state.abstract_draft}"
+                ),
+                log_callback=log_callback,
+            )
+        finally:
+            if self.minimal_test_mode:
+                self.max_figure_pdfs, self.max_figures_per_pdf, self.max_inserted_paper_figures = old_figure_limits
         state.figure_assets = [asset.to_dict() for asset in figure_registry.assets]
         heading_items = self._extract_headings_with_levels(state.report_outline)
         self._emit(
@@ -705,6 +954,8 @@ class AcademicGOUWorkflow:
         )
         heading_items = self._apply_depth_limits(heading_items, depth_outline_cfg)
         heading_items = self._ensure_min_outline_detail(heading_items, depth_outline_cfg)
+        if self.minimal_test_mode:
+            heading_items = self._fit_minimal_test_outline(heading_items)
         self._emit(
             f"[AcademicGOU] Headings after depth-limit: total={len(heading_items)} | "
             f"L1={sum(1 for _, lvl in heading_items if lvl == 1)} "
@@ -717,7 +968,7 @@ class AcademicGOUWorkflow:
         numbered_heading_items = self._number_headings(heading_items)
 
         section_blocks: List[tuple[str, int, str]] = []
-        min_section_chars = {"quick": 500, "standard": 800, "deep": 1100}.get(research_depth, 800)
+        min_section_chars = {"minimal": 260, "quick": 500, "standard": 800, "deep": 1100}.get(research_depth, 800)
         total_sections = len(numbered_heading_items)
         section_jobs: List[tuple[int, str, int, str, List[Dict[str, str]]]] = []
         for section_idx, (heading, level, numbered_heading) in enumerate(numbered_heading_items, 1):
@@ -772,27 +1023,39 @@ class AcademicGOUWorkflow:
 
         keywords = self._generate_keywords(state.abstract_draft)
         doc = Document()
-        self._add_cover_page(doc, state.user_topic)
-        self._add_toc(doc)
+        if self.minimal_test_mode:
+            doc.add_heading(report_name.strip() or state.user_topic, level=0)
+            doc.add_paragraph(self._clean_markdown_artifacts(state.abstract_draft))
+            doc.add_paragraph(keywords)
+        else:
+            self._add_cover_page(doc, state.user_topic)
+            self._add_toc(doc)
 
-        doc.add_heading("摘要", level=1)
-        doc.add_paragraph(self._clean_markdown_artifacts(state.abstract_draft))
-        doc.add_heading("关键字", level=1)
-        doc.add_paragraph(keywords)
-        doc.add_heading("研究报告", level=1)
+            doc.add_heading("摘要", level=1)
+            doc.add_paragraph(self._clean_markdown_artifacts(state.abstract_draft))
+            doc.add_heading("关键字", level=1)
+            doc.add_paragraph(keywords)
+            doc.add_heading("研究报告", level=1)
         chart_dir = self._project_artifact_dir() / "charts"
         chart_dir.mkdir(parents=True, exist_ok=True)
         total_charts_inserted = 0
         total_paper_figures_inserted = 0
         inserted_figure_ids: set[str] = set()
+        minimal_chart_table_inserted = False
         for heading, level, section_text in section_blocks:
             doc.add_heading(heading, level=min(max(level, 1), 3))
             cleaned_text = self._clean_markdown_artifacts(section_text)
             self._add_text_with_superscript_citations(doc, cleaned_text)
             # Detect data comparisons and insert charts/tables after each section
-            inserted = self._detect_and_insert_charts_for_section(
-                doc, cleaned_text, heading, chart_dir,
-            )
+            if self.minimal_test_mode:
+                inserted = 0
+                if not minimal_chart_table_inserted:
+                    inserted = self._insert_minimal_test_chart_table(doc, chart_dir)
+                    minimal_chart_table_inserted = True
+            else:
+                inserted = self._detect_and_insert_charts_for_section(
+                    doc, cleaned_text, heading, chart_dir,
+                )
             total_charts_inserted += inserted
             section_refs = self._select_references_for_heading(heading, verified_refs, top_k=10)
             paper_figures_inserted = self._insert_paper_figures_for_section(
@@ -812,13 +1075,18 @@ class AcademicGOUWorkflow:
         )
 
         # Insert research framework
-        if state.research_framework:
+        if state.research_framework and not self.minimal_test_mode:
             insert_research_framework_section(doc, state.research_framework)
 
-        doc.add_heading("参考文献", level=1)
+        if self.minimal_test_mode:
+            ref_heading = doc.add_paragraph()
+            ref_run = ref_heading.add_run("参考文献")
+            ref_run.bold = True
+        else:
+            doc.add_heading("参考文献", level=1)
         for line in reference_lines:
             doc.add_paragraph(line)
-        if self.enable_auto_charts:
+        if self.enable_auto_charts and not self.minimal_test_mode:
             self._add_visualization_section(doc, verified_refs)
 
         self._apply_docx_format(doc, state.format_spec)
@@ -830,6 +1098,72 @@ class AcademicGOUWorkflow:
 
         return state
 
+
+    def _fit_minimal_test_outline(self, heading_items: List[tuple[str, int]]) -> List[tuple[str, int]]:
+        """Force the minimal API run into 2 x (L1, L2, L3) without skipping API generation."""
+        fallback = [
+            ("研究背景与关键问题", 1),
+            ("核心文献与技术脉络", 2),
+            ("代表性证据链", 3),
+            ("方法比较与发展路径", 1),
+            ("关键指标与应用约束", 2),
+            ("后续验证重点", 3),
+        ]
+        groups: List[Dict[str, str]] = []
+        current: Optional[Dict[str, str]] = None
+        for title, level in heading_items:
+            if level == 1:
+                if len(groups) >= 2:
+                    break
+                current = {"l1": title, "l2": "", "l3": ""}
+                groups.append(current)
+            elif level == 2 and current and not current["l2"]:
+                current["l2"] = title
+            elif level == 3 and current and current["l2"] and not current["l3"]:
+                current["l3"] = title
+
+        while len(groups) < 2:
+            idx = len(groups)
+            groups.append({"l1": fallback[idx * 3][0], "l2": "", "l3": ""})
+
+        fitted: List[tuple[str, int]] = []
+        for idx, group in enumerate(groups[:2]):
+            fb = fallback[idx * 3: idx * 3 + 3]
+            fitted.append((group.get("l1") or fb[0][0], 1))
+            fitted.append((group.get("l2") or fb[1][0], 2))
+            fitted.append((group.get("l3") or fb[2][0], 3))
+        return fitted
+
+    def _insert_minimal_test_chart_table(self, doc: Document, chart_dir: Path) -> int:
+        """Insert exactly one chart and one table for the minimal API run."""
+        inserted = 0
+        chart_path = generate_chart_image(
+            ChartData(
+                chart_type="bar",
+                title="材料热膨胀系数对比",
+                x_label="材料体系",
+                y_label="热膨胀系数(ppm/K)",
+                categories=["环氧树脂体系", "接枝改性体系"],
+                series=[SeriesData(name="热膨胀系数", values=[30.0, 17.0])],
+            ),
+            chart_dir,
+        )
+        if chart_path:
+            insert_chart_into_docx(doc, chart_path, "材料热膨胀系数对比")
+            inserted += 1
+        insert_comparison_table(
+            doc,
+            TableData(
+                title="材料热膨胀系数对比",
+                headers=["材料体系", "热膨胀系数(ppm/K)", "测试用途"],
+                rows=[
+                    ["环氧树脂体系", "30", "基准绝缘封装"],
+                    ["接枝改性体系", "17", "热失配抑制"],
+                ],
+            ),
+        )
+        inserted += 1
+        return inserted
 
     def _build_report_filename(self, topic: str, report_name: str = "") -> str:
         base = (report_name or f"{topic}_academicgou").strip()
@@ -1105,6 +1439,17 @@ class AcademicGOUWorkflow:
 
     def _depth_outline_profile(self, research_depth: str) -> Dict[str, Any]:
         depth = (research_depth or "standard").strip().lower()
+        if self.minimal_test_mode or depth == "minimal":
+            return {
+                "level1_range": (2, 2),
+                "max_level2_per_l1": 1,
+                "max_level3_per_l2": 1,
+                "max_total_headings": 6,
+                "guidance": (
+                    "Minimal API smoke test: exactly two Level1 headings; each Level1 must contain exactly "
+                    "one Level2 heading and one Level3 heading. Keep sections concise and focused."
+                ),
+            }
         if depth == "quick":
             return {
                 "level1_range": (3, 4),
@@ -1883,9 +2228,9 @@ class AcademicGOUWorkflow:
         search_workers = self.search_concurrency if self.enable_concurrency else 1
         self._emit(f"[AcademicGOU] {stage_name} search concurrency: {search_workers}X", log_callback)
         depth_key = (research_depth or "standard").strip().lower()
-        max_rounds = 10
-        min_rounds_before_gate = 3
-        min_round_recall = 20
+        max_rounds = 1 if self.minimal_test_mode else 10
+        min_rounds_before_gate = 1 if self.minimal_test_mode else 3
+        min_round_recall = 5 if self.minimal_test_mode else 20
         query_variants = [
             self._build_search_query(query_seed),
             self._build_search_query(f"{query_seed}; keywords: dielectric insulation reliability partial discharge"),
@@ -1955,9 +2300,10 @@ class AcademicGOUWorkflow:
                 )
             used_queries.add(_query_key(q))
             self._emit(f"[AcademicGOU] Search query({stage_name}#{round_idx + 1}): {q}", log_callback)
+            search_rows = max(target_count * 3, 10) if self.minimal_test_mode else max(target_count * 3, 60)
             candidates, duplicate_hits = self._parallel_hybrid_search_with_crosscheck(
                 [q],
-                rows=max(target_count * 3, 60),
+                rows=search_rows,
                 year_from=year_from,
                 year_to=year_to,
                 max_workers=search_workers,

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Dict, Iterable, List, Optional
@@ -76,7 +77,8 @@ class FigureRegistry:
 
 
 def normalize_figure_caption(caption: str, fallback: str = "Referenced paper figure") -> str:
-    cleaned = " ".join((caption or "").replace("\n", " ").split())
+    text = re.sub(r"([A-Za-z])-\s+([A-Za-z])", r"\1\2", caption or "")
+    cleaned = " ".join(text.replace("\n", " ").split())
     if not cleaned:
         return fallback
     return cleaned[:260]

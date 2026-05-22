@@ -19,7 +19,7 @@ PyMuPDF>=1.23.0,<2.0.0      # Local PDF figure/image extraction
 
 # === Visualization & Data Models ===
 matplotlib>=3.7.0,<4.0.0    # Chart generation for DOCX reports
-numpy>=1.24.0,<2.0.0        # Matplotlib/data utilities
+numpy>=1.24.0,<3.0.0        # Matplotlib/data utilities
 pydantic>=2.0.0,<3.0.0      # Structured LLM output validation
 
 # === HTTP Client & Web Scraping ===

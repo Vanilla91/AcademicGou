@@ -1,68 +1,38 @@
-# OpenDraft
+# AcademicGOU npm Wrapper
 
-AI-powered research paper generator with verified citations.
-
-## Quick Start
+`npm/` 是历史 npx 包装入口目录，来源于 OpenDraft 的命令行分发方案。当前 AcademicGOU 公开版的主入口是仓库根目录的 Python GUI：
 
 ```bash
-npx opendraft
+python launch_gui.py
 ```
 
-That's it! The CLI will guide you through setup.
+## 当前状态
 
-## Requirements
+- 根包名为 `academicgou`，Python 入口为 `academicgou-gui`。
+- `npm/` 目录不再作为主要发布入口维护。
+- 如果后续需要恢复 `npx academicgou`，请先同步包名、仓库地址、CLI 参数和 Python 安装流程。
 
-- **Node.js 14+** (for npx)
-- **Python 3.10+** (must be installed on your system)
+## 推荐使用方式
 
-## Usage
+从仓库根目录安装并运行：
 
 ```bash
-# Interactive mode (recommended)
-npx opendraft
-
-# Quick generate
-npx opendraft "Your Research Topic"
-
-# With options
-npx opendraft "AI in Healthcare" --level master --lang en
+pip install -r requirements.txt
+python launch_gui.py
 ```
 
-## Options
-
-| Option | Description |
-|--------|-------------|
-| `--level` | Academic level: `research_paper`, `bachelor`, `master`, `phd` |
-| `--style` | Citation style: `apa`, `mla`, `chicago`, `ieee` |
-| `--lang` | Language: `en`, `de`, `es`, `fr`, `it`, `pt`, `zh`, `ja`, `ko`, `ru` |
-| `--author` | Your name (for cover page) |
-| `--institution` | University/institution name |
-
-## Troubleshooting
-
-### Python Not Found
-
-If you see "Python not found", install Python 3.10+:
-
-- **macOS**: `brew install python@3.11` or download from [python.org](https://python.org)
-- **Windows**: Download from [python.org](https://python.org) (check "Add to PATH")
-- **Linux**: `sudo apt install python3 python3-pip`
-
-### Installation Failed
-
-Try installing the Python package manually:
+或：
 
 ```bash
-pip install opendraft
+pip install .
+academicgou-gui
 ```
 
-## Links
+## 发布前检查
 
-- Website: https://opendraft.xyz
-- Documentation: https://opendraft.xyz/docs
-- GitHub: https://github.com/federicodeponte/opendraft
-- Issues: https://github.com/federicodeponte/opendraft/issues
+如果要公开发布 npm 包装器，请确认：
 
-## License
-
-MIT
+- 不再指向旧 OpenDraft 包名、网站或 issue 地址。
+- Node 入口会安装或调用本仓库的 `academicgou` Python 包。
+- README、`package.json`、许可证和仓库 URL 与根目录保持一致。
+- CLI 参数兼容现有 Python 工作流，不破坏 GUI 使用路径。
